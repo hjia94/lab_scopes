@@ -11,8 +11,8 @@ test_read_shot_same_record (no trigger needed)
     median shot (setup excluded) is within RIGOL_SHOT_BUDGET_S (default 0.7 s). :RUN at the end.
 
 test_live_shots (needs real triggers; skipped unless RIGOL_LIVE_SHOTS is set, e.g. 10)
-    On ONE connection, per shot: :RUN, then :TRIGger:STATus? 10 ms apart until it is no
-    longer STOP (the re-arm time, to about one round trip plus 10 ms; gives up after
+    On ONE connection, per shot: :RUN, then :TRIGger:STATus? 50 ms apart until it is no
+    longer STOP (the re-arm time, to about 75 ms; gives up after
     RIGOL_REARM_MAX_S, default 0.5 s), wait RIGOL_SHOT_PERIOD_S (default 1.0 s) from the
     :RUN, then read_shot (timed). Prints whether each record differs from the previous one
     (a new trigger was captured). The loop is not paced by the plasma, so a shot can land
@@ -92,7 +92,7 @@ def test_live_shots():
                 if time.monotonic() - t0 > REARM_MAX_S:
                     break
                 if statuses:
-                    time.sleep(0.01)  # at most ~40 queries per :RUN even if replies come fast
+                    time.sleep(0.05)  # gentle: at most ~7 queries per :RUN
                 statuses.append(scope.trigger_status())
             t_rearm = time.monotonic() - t0
             armed = statuses[-1] != "STOP"
