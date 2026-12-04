@@ -1,0 +1,103 @@
+"""Real-hardware checks for RigolDHO800.read_shot (BYTE, full record, connection kept open).
+
+Skipped unless RIGOL_SCOPE_IP is set. One connection per test, no connect loop:
+
+    RIGOL_SCOPE_IP=<address> pytest tests/test_rigol_shot_real.py -v -s
+
+test_read_shot_same_record (no trigger needed)
+    :STOP, then on ONE connection: read_channels(fmt='BYTE') as the reference, then
+    read_shot RIGOL_SHOT_ROUNDS times (default 3; the first includes the per-connection
+    setup). Asserts every read_shot returns the reference's codes and calibration and the
+    median shot (setup excluded) is within RIGOL_SHOT_BUDGET_S (default 0.7 s). :RUN at the end.
+
+test_live_shots (needs real triggers; skipped unless RIGOL_LIVE_SHOTS is set, e.g. 10)
+    On ONE connection, per shot: :RUN (timed), :TRIGger:STATus? right after it, wait
+    RIGOL_SHOT_PERIOD_S (default 1.0 s) from the :RUN, then read_shot (timed). Prints whether
+    each record differs from the previous one (a new trigger was captured). Asserts every
+    read after the first (which includes the setup) is within the budget. :RUN at the end.
+
+After a failure the scope is left running: one new connection, RIGOL_GAP_S (default 3 s)
+later, sends :RUN.
+"""
+
+import os
+import statistics
+import time
+
+import pytest
+
+from lab_scopes.rigol import RigolDHO800
+
+SCOPE_IP = os.environ.get("RIGOL_SCOPE_IP", "")
+ROUNDS = int(os.environ.get("RIGOL_SHOT_ROUNDS", "3"))
+BUDGET_S = float(os.environ.get("RIGOL_SHOT_BUDGET_S", "0.7"))
+LIVE_SHOTS = int(os.environ.get("RIGOL_LIVE_SHOTS", "0"))
+PERIOD_S = float(os.environ.get("RIGOL_SHOT_PERIOD_S", "1.0"))
+GAP_S = float(os.environ.get("RIGOL_GAP_S", "3"))
+CHANNELS = ["C1", "C2"]
+CAL_KEYS = ("x_increment", "x_origin", "x_reference", "y_increment", "y_origin", "y_reference")
+
+pytestmark = pytest.mark.skipif(not SCOPE_IP, reason="set RIGOL_SCOPE_IP to test a real Rigol scope")
+
+
+def _leave_running(scope):
+    """:RUN on this connection if it is still open, else on one new connection after RIGOL_GAP_S."""
+    if scope.connected:
+        scope.run()
+        scope.close()
+        return
+    time.sleep(GAP_S)
+    with RigolDHO800(SCOPE_IP, verbose=False) as s:
+        s.run()
+
+
+def test_read_shot_same_record():
+    scope = RigolDHO800(SCOPE_IP, verbose=False)
+    try:
+        scope.stop()
+        ref = scope.read_channels(CHANNELS, fmt="BYTE")
+        times = []
+        for i in range(ROUNDS):
+            t0 = time.monotonic()
+            shot = scope.read_shot(CHANNELS)
+            times.append(time.monotonic() - t0)
+            print(f"\nSHOT {i + 1}{' (with setup)' if i == 0 else ''}: read C1+C2 {times[-1]:.3f} s")
+            for ch in CHANNELS:
+                assert shot[ch].raw.tobytes() == ref[ch].raw.tobytes(), f"shot {i + 1} {ch}: codes differ"
+                for k in CAL_KEYS:
+                    assert shot[ch].metadata[k] == ref[ch].metadata[k], f"shot {i + 1} {ch}: {k} differs"
+    finally:
+        _leave_running(scope)
+    lean = times[1:] or times
+    print(f"\n{CHANNELS}: {ref[CHANNELS[0]].points} points each, identical to read_channels BYTE")
+    print(f"MEDIAN read_shot (setup excluded): {statistics.median(lean):.3f} s, budget {BUDGET_S:g} s")
+    assert statistics.median(lean) <= BUDGET_S
+
+
+@pytest.mark.skipif(LIVE_SHOTS <= 0, reason="set RIGOL_LIVE_SHOTS (e.g. 10) with shots firing")
+def test_live_shots():
+    scope = RigolDHO800(SCOPE_IP, verbose=False)
+    reads, runs, new_records = [], [], 0
+    previous = None
+    try:
+        for i in range(LIVE_SHOTS):
+            t0 = time.monotonic()
+            scope.run()
+            t_run = time.monotonic() - t0
+            status = scope.trigger_status()
+            time.sleep(max(0.0, PERIOD_S - (time.monotonic() - t0)))
+            t1 = time.monotonic()
+            shot = scope.read_shot(CHANNELS)
+            reads.append(time.monotonic() - t1)
+            runs.append(t_run)
+            codes = b"".join(shot[ch].raw.tobytes() for ch in CHANNELS)
+            new = previous is None or codes != previous
+            new_records += new
+            previous = codes
+            print(f"\nSHOT {i + 1}: :RUN {t_run * 1000:.0f} ms, status after :RUN {status}, "
+                  f"read C1+C2 {reads[-1]:.3f} s, new record {'yes' if new else 'NO'}")
+    finally:
+        _leave_running(scope)
+    print(f"\nMEDIAN :RUN {statistics.median(runs) * 1000:.0f} ms, read {statistics.median(reads):.3f} s; "
+          f"{new_records} of {LIVE_SHOTS} records new")
+    assert max(reads[1:] or reads) <= BUDGET_S  # the first read includes the setup

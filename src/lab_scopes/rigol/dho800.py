@@ -59,6 +59,7 @@ Public surface:
         sample_rate()                    -> float  (:ACQuire:SRATe?)
         vertical_scale(ch) / vertical_offset(ch)
         timebase_scale() / timebase_offset()
+        read_shot(chs)                   -> {ch: Waveform}   (per-shot BYTE read, connection kept open)
         read_channels(chs, fmt='WORD')   -> {ch: Waveform}   (one shot, several channels)
         read_channel(ch, fmt='WORD')     -> Waveform   (read_channels for one channel)
         screen_png(path)                 -> path   (:DISPlay:DATA? PNG dump)
@@ -547,8 +548,9 @@ class RigolDHO800:
         On the DHO804 (fw 00.01.05) WORD codes are not 0..4095: they sit around
         ``:WAVeform:YREFerence?`` (32768), spanning roughly 15,600..50,500 with about
         750 unevenly spaced levels per channel. ``'BYTE'`` (1 byte/point) is also
-        accepted but keeps about 4 fewer bits -- WORD is the right choice for data
-        acquisition. Conversion uses the literal guide formula
+        accepted and keeps about 4 fewer bits; for the interferometer J chose BYTE (bench
+        2026-12: phase differs from WORD by 0.6 mrad RMS against 9.6 mrad of pre-plasma
+        noise), read with ``read_shot``. Conversion uses the literal guide formula
         ``voltage = (raw - YORigin - YREFerence) * YINCrement``.
 
         ``verify_window=True`` reads each batch's ``:WAVeform:STARt?/:STOP?`` back and
@@ -561,14 +563,9 @@ class RigolDHO800:
         state/protocol problem.
         """
         fmt_up = self._check_format(fmt)
-        targets = {}
-        for key in channels:
-            ch = self.channel_name(key)
-            if key in targets or ch in targets.values():
-                raise ValueError(f"channel {key!r} requested twice")
-            targets[key] = ch
-        if not targets:
-            raise ValueError("no channels to read")
+        targets = self._targets(channels)
+        # This read moves :WAVeform:STARt/STOP/FORMat; read_shot must redo its setup.
+        self._shot_points = None
 
         self.wait_until_stopped()
 
@@ -582,6 +579,18 @@ class RigolDHO800:
 
         return {key: self._read_one_channel(ch, fmt_up, n_mdepth, tb_scale, tb_offset, verify_window)
                 for key, ch in targets.items()}
+
+    def _targets(self, channels):
+        """``{key: 'CHANnel<n>'}`` in the order given; ValueError on a duplicate or no channel."""
+        targets = {}
+        for key in channels:
+            ch = self.channel_name(key)
+            if key in targets or ch in targets.values():
+                raise ValueError(f"channel {key!r} requested twice")
+            targets[key] = ch
+        if not targets:
+            raise ValueError("no channels to read")
+        return targets
 
     def read_channel(self, channel, fmt='WORD', verify_window=False):
         """Read one displayed analog channel in MAXimum mode. Returns a ``Waveform``.
@@ -672,6 +681,97 @@ class RigolDHO800:
                       f"(~{float(tail[0]):.4g} V) -- the acquisition may not have "
                       f"captured a full record (no/late trigger, or :ACQuire:MDEPth larger "
                       f"than the timebase captures)")
+
+    # -- the per-shot read, connection kept open ------------------------------ #
+
+    # Set by the first read_shot on a connection: the record length (:ACQuire:MDEPth?) and
+    # the PREamble x_increment of that first shot. None: the setup runs on the next shot.
+    _shot_points = None
+    _shot_x_increment = None
+
+    # read_shot waits this long for STOP after :STOP (normally the first status reply).
+    SHOT_STOP_TIMEOUT_S = 0.5
+
+    def read_shot(self, channels):
+        """Read one shot of ``channels`` in BYTE format, full record, on a connection kept open.
+
+        Returns ``{key: Waveform}`` like ``read_channels``. Meant to be called once per shot
+        on the same instance; reconnecting is the caller's job.
+
+        Once per connection (the first call, after the scope has stopped): ``:WAVeform:MODE
+        MAXimum``, ``:WAVeform:FORMat BYTE``, ``:ACQuire:MDEPth?`` (the record length) and
+        ``:WAVeform:STARt 1`` / ``:WAVeform:STOP <record length>``. Every shot: ``:STOP``,
+        ``:TRIGger:STATus?``, then per channel ``:WAVeform:SOURce``, ``:WAVeform:PREamble?``
+        and one ``:WAVeform:DATA?``. Calibration comes from each channel's PREamble. Bench
+        2026-12 (DHO804, C1+C2, 1M points): about 0.51 s per shot.
+
+        Fails clearly, and never returns a partial record:
+          - a ``:WAVeform:DATA?`` block that is not exactly the record length raises
+            ``RigolScopeError`` (also the case when the firmware's per-transfer cap is
+            below the record length: use ``read_channels`` for such deep records);
+          - a PREamble ``x_increment`` different from this connection's first shot means
+            the timebase or memory depth changed, so the record length is stale: raises.
+        On any error the connection is closed and every later call raises
+        ``ScopeConnectionError``. There is no retry and no reconnect here: rapid
+        reconnects once jammed port 5555 until a power cycle. The scope is left STOPped
+        after a failure, so the caller sends ``:RUN`` on its new connection before the
+        next shot (otherwise the next read returns the old record).
+
+        The caller re-arms with ``run()`` after each read. A ``read_channels`` call in
+        between is safe: it moves the read settings, so the setup runs again on the next shot.
+
+        Window trap, if a time window is ever read instead of the full record: PREamble
+        ``x_origin`` stays the full record's origin, so the time axis must be shifted by
+        ``(STARt - 1) * x_increment`` (bench: without it the phase peak sat 30 ms early).
+        The PREamble ``points`` field is not the record length; ``:ACQuire:MDEPth?`` is.
+        """
+        targets = self._targets(channels)
+        try:
+            self._write(':STOP')
+            self.wait_until_stopped(timeout=self.SHOT_STOP_TIMEOUT_S, poll_interval=0.02)
+            if self._shot_points is None:
+                self._shot_points = self._prepare_shot_reads()
+                self._shot_x_increment = None
+            return {key: self._read_shot_channel(ch, self._shot_points)
+                    for key, ch in targets.items()}
+        except BaseException:
+            self.close()
+            raise
+
+    def _prepare_shot_reads(self):
+        """Per-connection read settings for read_shot; returns the record length."""
+        self._write(':WAVeform:MODE MAXimum')
+        self._write(':WAVeform:FORMat BYTE')
+        n = self.memory_depth()
+        if n <= 0:
+            raise RigolScopeError(f"scope reported memory depth {n}; nothing to read")
+        # STARt first: a STOP below the current STARt would be refused or clamped.
+        self._write(':WAVeform:STARt 1')
+        self._write(f':WAVeform:STOP {n}')
+        return n
+
+    def _read_shot_channel(self, ch, n):
+        self._write(f':WAVeform:SOURce {ch}')
+        cal = self._calibration_from_preamble('BYTE')
+        if self._shot_x_increment is None:
+            self._shot_x_increment = cal['x_increment']
+        elif cal['x_increment'] != self._shot_x_increment:
+            raise RigolScopeError(
+                f"{ch}: x_increment changed from {self._shot_x_increment:g} to "
+                f"{cal['x_increment']:g} s since the first shot on this connection "
+                f"(timebase or memory depth changed); reconnect to read the new record length"
+            )
+        payload, declared = self._read_block(':WAVeform:DATA?', timeout=self._waveform_read_timeout(n))
+        if declared != n:
+            raise RigolScopeError(
+                f"{ch}: :WAVeform:DATA? returned {declared} bytes, the record is {n} points "
+                f"(BYTE, 1 byte each); no partial record returned"
+            )
+        raw = np.frombuffer(payload, dtype=np.uint8)
+        voltage = (raw.astype(np.float64) - cal['y_origin'] - cal['y_reference']) * cal['y_increment']
+        t_arr = cal['x_origin'] + (np.arange(n, dtype=np.float64) - cal['x_reference']) * cal['x_increment']
+        metadata = {'format': 0, 'type': 1, 'points': n, 'count': 1, **cal}
+        return Waveform(channel=ch, raw=raw, voltage=voltage, time=t_arr, metadata=metadata)
 
     # -- screenshot --------------------------------------------------------- #
 
