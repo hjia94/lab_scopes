@@ -11,9 +11,12 @@ test_read_shot_same_record (no trigger needed)
     median shot (setup excluded) is within RIGOL_SHOT_BUDGET_S (default 0.7 s). :RUN at the end.
 
 test_live_shots (needs real triggers; skipped unless RIGOL_LIVE_SHOTS is set, e.g. 10)
-    On ONE connection, per shot: :RUN (timed), :TRIGger:STATus? right after it, wait
-    RIGOL_SHOT_PERIOD_S (default 1.0 s) from the :RUN, then read_shot (timed). Prints whether
-    each record differs from the previous one (a new trigger was captured). Asserts every
+    On ONE connection, per shot: :RUN, then :TRIGger:STATus? 10 ms apart until it is no
+    longer STOP (the re-arm time, to about one round trip plus 10 ms; gives up after
+    RIGOL_REARM_MAX_S, default 0.5 s), wait RIGOL_SHOT_PERIOD_S (default 1.0 s) from the
+    :RUN, then read_shot (timed). Prints whether each record differs from the previous one
+    (a new trigger was captured). The loop is not paced by the plasma, so a shot can land
+    while the scope is not armed: a few "NO" records are expected. Asserts every
     read after the first (which includes the setup) is within the budget. :RUN at the end.
 
 After a failure the scope is left running: one new connection, RIGOL_GAP_S (default 3 s)
@@ -34,6 +37,7 @@ BUDGET_S = float(os.environ.get("RIGOL_SHOT_BUDGET_S", "0.7"))
 LIVE_SHOTS = int(os.environ.get("RIGOL_LIVE_SHOTS", "0"))
 PERIOD_S = float(os.environ.get("RIGOL_SHOT_PERIOD_S", "1.0"))
 GAP_S = float(os.environ.get("RIGOL_GAP_S", "3"))
+REARM_MAX_S = float(os.environ.get("RIGOL_REARM_MAX_S", "0.5"))
 CHANNELS = ["C1", "C2"]
 CAL_KEYS = ("x_increment", "x_origin", "x_reference", "y_increment", "y_origin", "y_reference")
 
@@ -77,27 +81,41 @@ def test_read_shot_same_record():
 @pytest.mark.skipif(LIVE_SHOTS <= 0, reason="set RIGOL_LIVE_SHOTS (e.g. 10) with shots firing")
 def test_live_shots():
     scope = RigolDHO800(SCOPE_IP, verbose=False)
-    reads, runs, new_records = [], [], 0
+    reads, rearms, new_records = [], [], 0
     previous = None
     try:
         for i in range(LIVE_SHOTS):
             t0 = time.monotonic()
-            scope.run()
-            t_run = time.monotonic() - t0
-            status = scope.trigger_status()
+            scope.run()  # a write with no reply: the re-arm is timed by the status polls below
+            statuses = []
+            while not statuses or statuses[-1] == "STOP":
+                if time.monotonic() - t0 > REARM_MAX_S:
+                    break
+                if statuses:
+                    time.sleep(0.01)  # at most ~40 queries per :RUN even if replies come fast
+                statuses.append(scope.trigger_status())
+            t_rearm = time.monotonic() - t0
+            armed = statuses[-1] != "STOP"
+            if armed:
+                rearms.append(t_rearm)
             time.sleep(max(0.0, PERIOD_S - (time.monotonic() - t0)))
             t1 = time.monotonic()
             shot = scope.read_shot(CHANNELS)
             reads.append(time.monotonic() - t1)
-            runs.append(t_run)
             codes = b"".join(shot[ch].raw.tobytes() for ch in CHANNELS)
             new = previous is None or codes != previous
             new_records += new
             previous = codes
-            print(f"\nSHOT {i + 1}: :RUN {t_run * 1000:.0f} ms, status after :RUN {status}, "
-                  f"read C1+C2 {reads[-1]:.3f} s, new record {'yes' if new else 'NO'}")
+            rearm_text = (f"re-armed {t_rearm * 1000:.0f} ms after :RUN ({statuses[-1]}, "
+                          f"{len(statuses)} status queries)" if armed
+                          else f"still STOP {t_rearm * 1000:.0f} ms after :RUN ({len(statuses)} status queries)")
+            print(f"\nSHOT {i + 1}: {rearm_text}, read C1+C2 {reads[-1]:.3f} s, "
+                  f"new record {'yes' if new else 'NO'}")
     finally:
         _leave_running(scope)
-    print(f"\nMEDIAN :RUN {statistics.median(runs) * 1000:.0f} ms, read {statistics.median(reads):.3f} s; "
+    rearm_text = (f"re-arm median {statistics.median(rearms) * 1000:.0f} ms, max {max(rearms) * 1000:.0f} ms "
+                  f"({len(rearms)} of {LIVE_SHOTS} re-armed within {REARM_MAX_S:g} s)" if rearms
+                  else f"never re-armed within {REARM_MAX_S:g} s")
+    print(f"\n{rearm_text}; read median {statistics.median(reads):.3f} s; "
           f"{new_records} of {LIVE_SHOTS} records new")
     assert max(reads[1:] or reads) <= BUDGET_S  # the first read includes the setup
