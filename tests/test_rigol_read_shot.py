@@ -15,6 +15,8 @@ from lab_scopes.errors import ScopeConnectionError, ScopeTimeoutError
 from lab_scopes.rigol import RigolDHO800, RigolScopeError
 from test_rigol_deadline import connect, fake  # noqa: F401  (fake is a fixture)
 
+X_ORIGIN, X_INC = -0.038, 1.6e-7
+
 N = 10  # record length (:ACQuire:MDEPth?)
 # BYTE codes, including 0xFF (IAC to telnetlib) and 0x00.
 CODES = {
@@ -46,7 +48,7 @@ def block(data):
 def byte_scope(status=b"STOP\n", data=None, preambles=None):
     """Replies that follow :WAVeform:SOURce. ``data``/``preambles`` override per channel;
     a preamble value may be a list, one entry per call."""
-    state = {"src": "CHANnel1", "pre_calls": {}}
+    state = {"src": "CHANnel1", "pre_calls": {}, "start": 1, "stop": N}
     data = {**{ch: c.tobytes() for ch, c in CODES.items()}, **(data or {})}
     preambles = {**PRE, **(preambles or {})}
 
@@ -64,13 +66,26 @@ def byte_scope(status=b"STOP\n", data=None, preambles=None):
             pre = pre[min(i, len(pre) - 1)]
         conn.sendall((pre + "\n").encode())
 
+    def set_range(key, value):
+        def run(conn):
+            state[key] = value
+        return run
+
+    def send_data(conn):
+        payload = data[state["src"]]
+        if len(payload) == N:  # a well-formed record: honour STARt/STOP as the scope does
+            payload = payload[state["start"] - 1:state["stop"]]
+        conn.sendall(block(payload))
+
     return {
+        **{f":WAVeform:STARt {k}": set_range("start", k) for k in range(1, N + 1)},
+        **{f":WAVeform:STOP {k}": set_range("stop", k) for k in range(1, N + 1)},
         ":TRIGger:STATus?": status,
         ":ACQuire:MDEPth?": b"1.0000E+01\n",
         ":WAVeform:SOURce CHANnel1": select("CHANnel1"),
         ":WAVeform:SOURce CHANnel2": select("CHANnel2"),
         ":WAVeform:PREamble?": send_preamble,
-        ":WAVeform:DATA?": lambda conn: conn.sendall(block(data[state["src"]])),
+        ":WAVeform:DATA?": send_data,
     }
 
 
@@ -102,7 +117,7 @@ def test_setup_once_per_connection_then_lean_shots(fake):
 def test_data_block_not_record_length_fails_and_closes(fake, n_bytes):
     server = fake(byte_scope(data={"CHANnel2": bytes(n_bytes)}))
     scope = connect(server)
-    with pytest.raises(RigolScopeError, match=f"returned {n_bytes} bytes, the record is {N}"):
+    with pytest.raises(RigolScopeError, match=f"returned {n_bytes} bytes, expected {N} points"):
         scope.read_shot(["C1", "C2"])
     assert not scope.connected
     assert server.closed.wait(1.0)
@@ -131,3 +146,26 @@ def test_not_stopped_fails_and_closes(fake, monkeypatch):
         scope.read_shot(["C1", "C2"])
     assert not scope.connected
     assert not any(line.startswith(":WAVeform") for line in server.lines())
+
+
+def test_window_reads_a_slice_with_shifted_time_axis(fake):
+    server = fake(byte_scope())
+    window = (X_ORIGIN + 3 * X_INC, X_ORIGIN + 6 * X_INC)  # samples 3..6 (0-based)
+    with connect(server) as scope:
+        windowed = scope.read_shot(["C1", "C2"], window=window)
+        full = scope.read_shot(["C1", "C2"])  # window changed: the setup runs again
+    window_setup = [":WAVeform:MODE MAXimum", ":WAVeform:FORMat BYTE", ":ACQuire:MDEPth?",
+                    ":WAVeform:PREamble?", ":WAVeform:STARt 1", ":WAVeform:STOP 7", ":WAVeform:STARt 4"]
+    assert server.lines() == (["*IDN?", ":STOP", ":TRIGger:STATus?"] + window_setup + shot_lines()
+                              + [":STOP", ":TRIGger:STATus?"] + SETUP_LINES + shot_lines())
+    for key, ch in (("C1", "CHANnel1"), ("C2", "CHANnel2")):
+        wf = windowed[key]
+        np.testing.assert_array_equal(wf.raw, CODES[ch][3:7])
+        np.testing.assert_allclose(wf.voltage, expected_volts(ch)[3:7])
+        # The trap: PREamble x_origin is the full record's; the time axis starts at sample 3.
+        np.testing.assert_allclose(wf.time, full[key].time[3:7], rtol=0, atol=1e-12)
+        md = wf.metadata
+        assert md["points"] == 4 and md["window_start"] == 4 and md["record_points"] == N
+        assert md["record_x_origin"] == X_ORIGIN
+        assert md["x_origin"] == pytest.approx(X_ORIGIN + 3 * X_INC, abs=1e-15)
+        np.testing.assert_array_equal(full[key].raw, CODES[ch])

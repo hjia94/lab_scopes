@@ -8,14 +8,16 @@ test_read_shot_same_record (no trigger needed)
     :STOP, then on ONE connection: read_channels(fmt='BYTE') as the reference, then
     read_shot RIGOL_SHOT_ROUNDS times (default 3; the first includes the per-connection
     setup). Asserts every read_shot returns the reference's codes and calibration and the
-    median shot (setup excluded) is within RIGOL_SHOT_BUDGET_S (default 0.7 s). :RUN at the end.
+    median shot (setup excluded) is within RIGOL_SHOT_BUDGET_S (default 0.7 s). With
+    RIGOL_SHOT_WINDOW="t_start,t_stop" (s) it also reads that window RIGOL_SHOT_ROUNDS times
+    and checks it is an exact slice of the full record with a matching time axis. :RUN at the end.
 
 test_live_shots (needs real triggers; skipped unless RIGOL_LIVE_SHOTS is set, e.g. 10)
     On ONE connection, per shot: :RUN, then :TRIGger:STATus? 50 ms apart until it is no
     longer STOP (the re-arm time, to about 75 ms; gives up after
     RIGOL_REARM_MAX_S, default 0.5 s), wait RIGOL_SHOT_PERIOD_S (default 1.0 s) from the
-    :RUN, then read_shot (timed). Prints whether each record differs from the previous one
-    (a new trigger was captured). The loop is not paced by the plasma, so a shot can land
+    :RUN, then read_shot (timed; the RIGOL_SHOT_WINDOW window if set). Prints whether
+    each record differs from the previous one (a new trigger was captured). The loop is not paced by the plasma, so a shot can land
     while the scope is not armed: a few "NO" records are expected. Asserts every
     read after the first (which includes the setup) is within the budget. :RUN at the end.
 
@@ -38,6 +40,10 @@ LIVE_SHOTS = int(os.environ.get("RIGOL_LIVE_SHOTS", "0"))
 PERIOD_S = float(os.environ.get("RIGOL_SHOT_PERIOD_S", "1.0"))
 GAP_S = float(os.environ.get("RIGOL_GAP_S", "3"))
 REARM_MAX_S = float(os.environ.get("RIGOL_REARM_MAX_S", "0.5"))
+# "t_start,t_stop" in s, e.g. "-0.008,0.092": also read that window (same-record test) and
+# use it in the live loop.
+WINDOW = tuple(float(t) for t in os.environ["RIGOL_SHOT_WINDOW"].split(",")) \
+    if os.environ.get("RIGOL_SHOT_WINDOW") else None
 CHANNELS = ["C1", "C2"]
 CAL_KEYS = ("x_increment", "x_origin", "x_reference", "y_increment", "y_origin", "y_reference")
 
@@ -70,6 +76,25 @@ def test_read_shot_same_record():
                 assert shot[ch].raw.tobytes() == ref[ch].raw.tobytes(), f"shot {i + 1} {ch}: codes differ"
                 for k in CAL_KEYS:
                     assert shot[ch].metadata[k] == ref[ch].metadata[k], f"shot {i + 1} {ch}: {k} differs"
+        if WINDOW is not None:
+            win_times = []
+            for i in range(ROUNDS):
+                t0 = time.monotonic()
+                win = scope.read_shot(CHANNELS, window=WINDOW)
+                win_times.append(time.monotonic() - t0)
+                print(f"\nWINDOW {WINDOW[0]:g}..{WINDOW[1]:g} s SHOT {i + 1}"
+                      f"{' (with setup)' if i == 0 else ''}: read C1+C2 {win_times[-1]:.3f} s")
+                for ch in CHANNELS:
+                    md = win[ch].metadata
+                    first = md["window_start"] - 1
+                    full = ref[ch]
+                    assert win[ch].raw.tobytes() == full.raw[first:first + md["points"]].tobytes(), \
+                        f"window {ch}: codes are not a slice of the full record"
+                    assert abs(win[ch].time[0] - full.time[first]) < 1e-9, f"window {ch}: time axis not shifted"
+                    assert win[ch].time[0] >= WINDOW[0] - md["x_increment"]
+            print(f"WINDOW: {md['points']} points from sample {md['window_start']}, "
+                  f"t {win[CHANNELS[0]].time[0]:.6f}..{win[CHANNELS[0]].time[-1]:.6f} s; "
+                  f"median (setup excluded) {statistics.median(win_times[1:] or win_times):.3f} s")
     finally:
         _leave_running(scope)
     lean = times[1:] or times
@@ -100,7 +125,7 @@ def test_live_shots():
                 rearms.append(t_rearm)
             time.sleep(max(0.0, PERIOD_S - (time.monotonic() - t0)))
             t1 = time.monotonic()
-            shot = scope.read_shot(CHANNELS)
+            shot = scope.read_shot(CHANNELS, window=WINDOW)
             reads.append(time.monotonic() - t1)
             codes = b"".join(shot[ch].raw.tobytes() for ch in CHANNELS)
             new = previous is None or codes != previous

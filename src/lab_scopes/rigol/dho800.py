@@ -59,7 +59,7 @@ Public surface:
         sample_rate()                    -> float  (:ACQuire:SRATe?)
         vertical_scale(ch) / vertical_offset(ch)
         timebase_scale() / timebase_offset()
-        read_shot(chs)                   -> {ch: Waveform}   (per-shot BYTE read, connection kept open)
+        read_shot(chs, window=None)      -> {ch: Waveform}   (per-shot BYTE read, connection kept open)
         read_channels(chs, fmt='WORD')   -> {ch: Waveform}   (one shot, several channels)
         read_channel(ch, fmt='WORD')     -> Waveform   (read_channels for one channel)
         screen_png(path)                 -> path   (:DISPlay:DATA? PNG dump)
@@ -565,7 +565,7 @@ class RigolDHO800:
         fmt_up = self._check_format(fmt)
         targets = self._targets(channels)
         # This read moves :WAVeform:STARt/STOP/FORMat; read_shot must redo its setup.
-        self._shot_points = None
+        self._shot = None
 
         self.wait_until_stopped()
 
@@ -684,33 +684,40 @@ class RigolDHO800:
 
     # -- the per-shot read, connection kept open ------------------------------ #
 
-    # Set by the first read_shot on a connection: the record length (:ACQuire:MDEPth?) and
-    # the PREamble x_increment of that first shot. None: the setup runs on the next shot.
-    _shot_points = None
-    _shot_x_increment = None
+    # Per-connection read_shot setup: None, or a dict with the window asked for, the
+    # 1-based STARt, the point count read, the record length and the x axis it was set up
+    # for. None: the setup runs on the next shot.
+    _shot = None
 
     # read_shot waits this long for STOP after :STOP (normally the first status reply).
     SHOT_STOP_TIMEOUT_S = 0.5
 
-    def read_shot(self, channels):
-        """Read one shot of ``channels`` in BYTE format, full record, on a connection kept open.
+    def read_shot(self, channels, window=None):
+        """Read one shot of ``channels`` in BYTE format on a connection kept open.
 
         Returns ``{key: Waveform}`` like ``read_channels``. Meant to be called once per shot
         on the same instance; reconnecting is the caller's job.
 
-        Once per connection (the first call, after the scope has stopped): ``:WAVeform:MODE
-        MAXimum``, ``:WAVeform:FORMat BYTE``, ``:ACQuire:MDEPth?`` (the record length) and
-        ``:WAVeform:STARt 1`` / ``:WAVeform:STOP <record length>``. Every shot: ``:STOP``,
-        ``:TRIGger:STATus?``, then per channel ``:WAVeform:SOURce``, ``:WAVeform:PREamble?``
-        and one ``:WAVeform:DATA?``. Calibration comes from each channel's PREamble. Bench
-        2026-12 (DHO804, C1+C2, 1M points): about 0.51 s per shot.
+        ``window=None`` reads the full record. ``window=(t_start, t_stop)`` reads only the
+        samples between those times (s, relative to the trigger, both ends included) -- less
+        data, so a faster read (bench 2026-12, -8..92 ms of a 1M record: 0.39 s vs 0.51 s).
+
+        Once per connection, and again when ``window`` changes (on the first call, after the
+        scope has stopped): ``:WAVeform:MODE MAXimum``, ``:WAVeform:FORMat BYTE``,
+        ``:ACQuire:MDEPth?`` (the record length), then ``:WAVeform:STARt`` /
+        ``:WAVeform:STOP`` (with a window, after one ``:WAVeform:PREamble?`` for the x axis).
+        Every shot: ``:STOP``, ``:TRIGger:STATus?``, then per channel ``:WAVeform:SOURce``,
+        ``:WAVeform:PREamble?`` and one ``:WAVeform:DATA?``. Calibration comes from each
+        channel's PREamble. Bench 2026-12 (DHO804, C1+C2, 1M points, full record): about
+        0.51 s per shot.
 
         Fails clearly, and never returns a partial record:
-          - a ``:WAVeform:DATA?`` block that is not exactly the record length raises
+          - a ``:WAVeform:DATA?`` block that is not exactly the expected point count raises
             ``RigolScopeError`` (also the case when the firmware's per-transfer cap is
-            below the record length: use ``read_channels`` for such deep records);
-          - a PREamble ``x_increment`` different from this connection's first shot means
-            the timebase or memory depth changed, so the record length is stale: raises.
+            below it: use ``read_channels`` for such deep records);
+          - a PREamble ``x_increment`` different from the one this setup used means the
+            timebase or memory depth changed, so the record length is stale: raises. With a
+            window, a changed ``x_origin`` raises too (the window would sit elsewhere).
         On any error the connection is closed and every later call raises
         ``ScopeConnectionError``. There is no retry and no reconnect here: rapid
         reconnects once jammed port 5555 until a power cycle. The scope is left STOPped
@@ -720,57 +727,93 @@ class RigolDHO800:
         The caller re-arms with ``run()`` after each read. A ``read_channels`` call in
         between is safe: it moves the read settings, so the setup runs again on the next shot.
 
-        Window trap, if a time window is ever read instead of the full record: PREamble
-        ``x_origin`` stays the full record's origin, so the time axis must be shifted by
-        ``(STARt - 1) * x_increment`` (bench: without it the phase peak sat 30 ms early).
-        The PREamble ``points`` field is not the record length; ``:ACQuire:MDEPth?`` is.
+        Window trap, handled here: PREamble ``x_origin`` stays the full record's origin
+        whatever ``:WAVeform:STARt`` is, so the time axis is shifted by ``(STARt - 1) *
+        x_increment`` (bench: without it the phase peak sat 30 ms early). A windowed
+        Waveform's metadata ``x_origin`` is the time of its first sample, so
+        ``x_origin + (i - x_reference) * x_increment`` holds for it; ``record_x_origin``,
+        ``window_start`` (STARt) and ``record_points`` keep the full-record values. The
+        PREamble ``points`` field is not the record length; ``:ACQuire:MDEPth?`` is.
         """
         targets = self._targets(channels)
+        if window is not None:
+            t_start, t_stop = (float(t) for t in window)
+            if not t_start < t_stop:
+                raise ValueError(f"window start must be before its stop: {window!r}")
+            window = (t_start, t_stop)
         try:
             self._write(':STOP')
             self.wait_until_stopped(timeout=self.SHOT_STOP_TIMEOUT_S, poll_interval=0.02)
-            if self._shot_points is None:
-                self._shot_points = self._prepare_shot_reads()
-                self._shot_x_increment = None
-            return {key: self._read_shot_channel(ch, self._shot_points)
-                    for key, ch in targets.items()}
+            if self._shot is None or self._shot['window'] != window:
+                self._shot = None
+                self._shot = self._prepare_shot_reads(window)
+            return {key: self._read_shot_channel(ch, self._shot) for key, ch in targets.items()}
         except BaseException:
             self.close()
             raise
 
-    def _prepare_shot_reads(self):
-        """Per-connection read settings for read_shot; returns the record length."""
+    def _prepare_shot_reads(self, window):
+        """Read settings for read_shot; returns the setup dict (see ``_shot``)."""
         self._write(':WAVeform:MODE MAXimum')
         self._write(':WAVeform:FORMat BYTE')
-        n = self.memory_depth()
-        if n <= 0:
-            raise RigolScopeError(f"scope reported memory depth {n}; nothing to read")
-        # STARt first: a STOP below the current STARt would be refused or clamped.
+        n_record = self.memory_depth()
+        if n_record <= 0:
+            raise RigolScopeError(f"scope reported memory depth {n_record}; nothing to read")
+        setup = {'window': window, 'start': 1, 'n': n_record, 'record_points': n_record,
+                 'x_increment': None, 'x_origin': None}
+        if window is not None:
+            cal = self._calibration_from_preamble('BYTE')
+            x_inc, x_org, x_ref = cal['x_increment'], cal['x_origin'], cal['x_reference']
+            if x_inc <= 0:
+                raise RigolScopeError(f"PREamble x_increment {x_inc}; cannot place the window")
+            # 0-based sample index of time t: (t - x_origin) / x_increment + x_reference.
+            first = max(0, int(np.ceil((window[0] - x_org) / x_inc + x_ref - 1e-6)))
+            last = min(n_record - 1, int(np.floor((window[1] - x_org) / x_inc + x_ref + 1e-6)))
+            if first > last:
+                raise RigolScopeError(
+                    f"window {window[0]:g}..{window[1]:g} s is outside the record "
+                    f"({x_org:g} s, {n_record} points of {x_inc:g} s)"
+                )
+            setup.update(start=first + 1, n=last - first + 1, x_increment=x_inc, x_origin=x_org)
+        # STARt 1 first: a STOP below the current STARt would be refused or clamped.
         self._write(':WAVeform:STARt 1')
-        self._write(f':WAVeform:STOP {n}')
-        return n
+        self._write(f":WAVeform:STOP {setup['start'] + setup['n'] - 1}")
+        if setup['start'] != 1:
+            self._write(f":WAVeform:STARt {setup['start']}")
+        return setup
 
-    def _read_shot_channel(self, ch, n):
+    def _read_shot_channel(self, ch, setup):
+        n = setup['n']
         self._write(f':WAVeform:SOURce {ch}')
         cal = self._calibration_from_preamble('BYTE')
-        if self._shot_x_increment is None:
-            self._shot_x_increment = cal['x_increment']
-        elif cal['x_increment'] != self._shot_x_increment:
+        if setup['x_increment'] is None:
+            setup['x_increment'] = cal['x_increment']  # full record: the first shot sets it
+        elif cal['x_increment'] != setup['x_increment']:
             raise RigolScopeError(
-                f"{ch}: x_increment changed from {self._shot_x_increment:g} to "
-                f"{cal['x_increment']:g} s since the first shot on this connection "
+                f"{ch}: x_increment changed from {setup['x_increment']:g} to "
+                f"{cal['x_increment']:g} s since this connection's read setup "
                 f"(timebase or memory depth changed); reconnect to read the new record length"
+            )
+        if setup['window'] is not None and cal['x_origin'] != setup['x_origin']:
+            raise RigolScopeError(
+                f"{ch}: x_origin changed from {setup['x_origin']:g} to {cal['x_origin']:g} s "
+                f"since this connection's read setup (timebase offset changed); reconnect"
             )
         payload, declared = self._read_block(':WAVeform:DATA?', timeout=self._waveform_read_timeout(n))
         if declared != n:
             raise RigolScopeError(
-                f"{ch}: :WAVeform:DATA? returned {declared} bytes, the record is {n} points "
+                f"{ch}: :WAVeform:DATA? returned {declared} bytes, expected {n} points "
                 f"(BYTE, 1 byte each); no partial record returned"
             )
         raw = np.frombuffer(payload, dtype=np.uint8)
         voltage = (raw.astype(np.float64) - cal['y_origin'] - cal['y_reference']) * cal['y_increment']
-        t_arr = cal['x_origin'] + (np.arange(n, dtype=np.float64) - cal['x_reference']) * cal['x_increment']
-        metadata = {'format': 0, 'type': 1, 'points': n, 'count': 1, **cal}
+        # The window trap: PREamble x_origin is the full record's; shift by (STARt - 1) samples.
+        x_origin = cal['x_origin'] + (setup['start'] - 1) * cal['x_increment']
+        t_arr = x_origin + (np.arange(n, dtype=np.float64) - cal['x_reference']) * cal['x_increment']
+        metadata = {'format': 0, 'type': 1, 'points': n, 'count': 1, **cal, 'x_origin': x_origin}
+        if setup['window'] is not None:
+            metadata.update(record_x_origin=cal['x_origin'], window_start=setup['start'],
+                            record_points=setup['record_points'])
         return Waveform(channel=ch, raw=raw, voltage=voltage, time=t_arr, metadata=metadata)
 
     # -- screenshot --------------------------------------------------------- #
