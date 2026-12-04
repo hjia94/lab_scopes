@@ -119,3 +119,30 @@ def test_live_shots():
     print(f"\n{rearm_text}; read median {statistics.median(reads):.3f} s; "
           f"{new_records} of {LIVE_SHOTS} records new")
     assert max(reads[1:] or reads) <= BUDGET_S  # the first read includes the setup
+
+
+REPORT_QUERIES = (
+    ":ACQuire:TYPE?", ":ACQuire:MDEPth?", ":ACQuire:SRATe?",
+    ":TIMebase:MAIN:SCALe?", ":TIMebase:MAIN:OFFSet?", ":TIMebase:DELay:ENABle?",
+    ":TRIGger:SWEep?", ":TRIGger:HOLDoff?",
+    ":DISPlay:TYPE?", ":DISPlay:GRADing:TIME?", ":MEASure:STATistic:DISPlay?",
+    *(f":CHANnel{n}:DISPlay?" for n in range(1, 5)),
+    *(f":MATH{n}:DISPlay?" for n in range(1, 5)),
+)
+
+
+@pytest.mark.skipif(not os.environ.get("RIGOL_REPORT"), reason="set RIGOL_REPORT=1 to print the scope's settings")
+def test_report_settings():
+    """Read-only: settings that could slow the re-arm after :RUN, plus one screenshot.
+
+    One connection; queries only (nothing is set, no :STOP or :RUN). Stops at the first query
+    that gets no reply within 3 s. The screenshot goes to RIGOL_SCREENSHOT (default
+    rigol_screen.png in the current directory).
+    """
+    path = os.environ.get("RIGOL_SCREENSHOT", "rigol_screen.png")
+    with RigolDHO800(SCOPE_IP, verbose=False) as scope:
+        print(f"\n*IDN? {scope.idn}")
+        for q in REPORT_QUERIES:
+            print(f"{q} {scope._query(q, timeout=3)}")
+        scope.screen_png(path)
+        print(f"screenshot saved to {path}")
