@@ -1,173 +1,150 @@
-"""Real-hardware checks for RigolDHO800.read_shot (BYTE, full record, connection kept open).
+"""Real-hardware checks for the Rigol shot cycle (start_shots / next_shot / leave_running).
 
-Skipped unless RIGOL_SCOPE_IP is set. One connection per test, no connect loop:
+Skipped unless RIGOL_SCOPE_IP is set. Both tests need shots firing (any repetition rate);
+both use one connection, except that the live loop reconnects once after a lost shot, as a
+caller should. Neither sends :STOP/:RUN per shot or changes trigger settings; the scope is
+left running with its full read range restored at the end.
 
     RIGOL_SCOPE_IP=<address> pytest tests/test_rigol_shot_real.py -v -s
 
-test_read_shot_same_record (no trigger needed)
-    :STOP, then on ONE connection: read_channels(fmt='BYTE') as the reference, then
-    read_shot RIGOL_SHOT_ROUNDS times (default 3; the first includes the per-connection
-    setup). Asserts every read_shot returns the reference's codes and calibration and the
-    median shot (setup excluded) is within RIGOL_SHOT_BUDGET_S (default 0.7 s). With
-    RIGOL_SHOT_WINDOW="t_start,t_stop" (s) it also reads that window RIGOL_SHOT_ROUNDS times
-    and checks it is an exact slice of the full record with a matching time axis. :RUN at the end.
+test_same_record
+    Arms with :SINGle, reads the next shot's window without re-arming, then reads the same
+    stopped record in full with read_channels(fmt='BYTE'). Asserts the window is an exact
+    slice of the full record and its time axis matches the full record's.
 
-test_live_shots (needs real triggers; skipped unless RIGOL_LIVE_SHOTS is set, e.g. 10)
-    On ONE connection, per shot: :RUN, then :TRIGger:STATus? 50 ms apart until it is no
-    longer STOP (the re-arm time, to about 75 ms; gives up after
-    RIGOL_REARM_MAX_S, default 0.5 s), wait RIGOL_SHOT_PERIOD_S (default 1.0 s) from the
-    :RUN, then read_shot (timed; the RIGOL_SHOT_WINDOW window if set). Prints whether
-    each record differs from the previous one (a new trigger was captured). The loop is not paced by the plasma, so a shot can land
-    while the scope is not armed: a few "NO" records are expected. Asserts every
-    read after the first (which includes the setup) is within the budget. :RUN at the end.
+test_live_loop (skipped unless RIGOL_LIVE_SHOTS is set, e.g. 300)
+    RIGOL_LIVE_SHOTS shots in a loop. After a lost shot (RigolShotLost): wait
+    RIGOL_RECONNECT_WAIT_S (default 3 s), one reconnect, start again; a second lost shot in
+    a row, or a failed reconnect, ends the test. Checks every shot: no codes at 0 or 255
+    (clipping), no record identical to the previous one, calibration constant. Shots the scope
+    missed are estimated from STOP-to-STOP gaps longer than 1.5x the median gap. Asserts no
+    lost shots, missed <= RIGOL_MAX_MISSED_PCT (default 1) percent, no clipping, no duplicates.
 
-After a failure the scope is left running: one new connection, RIGOL_GAP_S (default 3 s)
-later, sends :RUN.
+Settings (environment):
+    RIGOL_SHOT_WINDOW      "t_start,t_stop" in s (default "-0.008,0.092"); "full" = whole record
+    RIGOL_SETTLE_S         wait after STOP before reading (default 0.1)
+    RIGOL_NO_SHOT_S        give up when no trigger comes for this long (default 60); a guard
+                           for "shots are not firing", not a shot-rate setting
 """
 
+import hashlib
 import os
 import statistics
 import time
 
+import numpy as np
 import pytest
 
-from lab_scopes.rigol import RigolDHO800
+from lab_scopes.rigol import RigolDHO800, RigolNoTrigger, RigolShotLost
 
 SCOPE_IP = os.environ.get("RIGOL_SCOPE_IP", "")
-ROUNDS = int(os.environ.get("RIGOL_SHOT_ROUNDS", "3"))
-BUDGET_S = float(os.environ.get("RIGOL_SHOT_BUDGET_S", "0.7"))
+_win = os.environ.get("RIGOL_SHOT_WINDOW", "-0.008,0.092")
+WINDOW = None if _win.strip().lower() == "full" else tuple(float(t) for t in _win.split(","))
+SETTLE_S = float(os.environ.get("RIGOL_SETTLE_S", "0.1"))
+NO_SHOT_S = float(os.environ.get("RIGOL_NO_SHOT_S", "60"))
 LIVE_SHOTS = int(os.environ.get("RIGOL_LIVE_SHOTS", "0"))
-PERIOD_S = float(os.environ.get("RIGOL_SHOT_PERIOD_S", "1.0"))
-GAP_S = float(os.environ.get("RIGOL_GAP_S", "3"))
-REARM_MAX_S = float(os.environ.get("RIGOL_REARM_MAX_S", "0.5"))
-# "t_start,t_stop" in s, e.g. "-0.008,0.092": also read that window (same-record test) and
-# use it in the live loop.
-WINDOW = tuple(float(t) for t in os.environ["RIGOL_SHOT_WINDOW"].split(",")) \
-    if os.environ.get("RIGOL_SHOT_WINDOW") else None
+RECONNECT_WAIT_S = float(os.environ.get("RIGOL_RECONNECT_WAIT_S", "3"))
+MAX_MISSED_PCT = float(os.environ.get("RIGOL_MAX_MISSED_PCT", "1"))
 CHANNELS = ["C1", "C2"]
-CAL_KEYS = ("x_increment", "x_origin", "x_reference", "y_increment", "y_origin", "y_reference")
+YCAL = ("y_increment", "y_origin", "y_reference")
 
 pytestmark = pytest.mark.skipif(not SCOPE_IP, reason="set RIGOL_SCOPE_IP to test a real Rigol scope")
 
 
-def _leave_running(scope):
-    """:RUN on this connection if it is still open, else on one new connection after RIGOL_GAP_S."""
+def _open():
+    scope = RigolDHO800(SCOPE_IP, verbose=False)
+    scope.start_shots(CHANNELS, window=WINDOW, settle=SETTLE_S)
+    return scope
+
+
+def _finish(scope, failed):
+    """Leave the scope running with its full read range: on this connection if it is healthy,
+    otherwise on one new connection after RIGOL_RECONNECT_WAIT_S."""
     if scope.connected:
-        scope.run()
+        scope.leave_running()
         scope.close()
-        return
-    time.sleep(GAP_S)
-    with RigolDHO800(SCOPE_IP, verbose=False) as s:
-        s.run()
+    elif failed:
+        time.sleep(RECONNECT_WAIT_S)
+        with RigolDHO800(SCOPE_IP, verbose=False) as s:
+            s.leave_running()
 
 
-def test_read_shot_same_record():
-    scope = RigolDHO800(SCOPE_IP, verbose=False)
+def test_same_record():
+    scope = _open()
+    failed = True
     try:
-        scope.stop()
-        ref = scope.read_channels(CHANNELS, fmt="BYTE")
-        times = []
-        for i in range(ROUNDS):
-            t0 = time.monotonic()
-            shot = scope.read_shot(CHANNELS)
-            times.append(time.monotonic() - t0)
-            print(f"\nSHOT {i + 1}{' (with setup)' if i == 0 else ''}: read C1+C2 {times[-1]:.3f} s")
-            for ch in CHANNELS:
-                assert shot[ch].raw.tobytes() == ref[ch].raw.tobytes(), f"shot {i + 1} {ch}: codes differ"
-                for k in CAL_KEYS:
-                    assert shot[ch].metadata[k] == ref[ch].metadata[k], f"shot {i + 1} {ch}: {k} differs"
-        if WINDOW is not None:
-            win_times = []
-            for i in range(ROUNDS):
-                t0 = time.monotonic()
-                win = scope.read_shot(CHANNELS, window=WINDOW)
-                win_times.append(time.monotonic() - t0)
-                print(f"\nWINDOW {WINDOW[0]:g}..{WINDOW[1]:g} s SHOT {i + 1}"
-                      f"{' (with setup)' if i == 0 else ''}: read C1+C2 {win_times[-1]:.3f} s")
-                for ch in CHANNELS:
-                    md = win[ch].metadata
-                    first = md["window_start"] - 1
-                    full = ref[ch]
-                    assert win[ch].raw.tobytes() == full.raw[first:first + md["points"]].tobytes(), \
-                        f"window {ch}: codes are not a slice of the full record"
-                    assert abs(win[ch].time[0] - full.time[first]) < 1e-9, f"window {ch}: time axis not shifted"
-                    assert win[ch].time[0] >= WINDOW[0] - md["x_increment"]
-            print(f"WINDOW: {md['points']} points from sample {md['window_start']}, "
-                  f"t {win[CHANNELS[0]].time[0]:.6f}..{win[CHANNELS[0]].time[-1]:.6f} s; "
-                  f"median (setup excluded) {statistics.median(win_times[1:] or win_times):.3f} s")
+        try:
+            shot = scope.next_shot(timeout=NO_SHOT_S, rearm=False)
+        except RigolNoTrigger:
+            pytest.fail(f"no trigger for {NO_SHOT_S:g} s: are shots firing?")
+        full = scope.read_channels(CHANNELS, fmt="BYTE")  # the same stopped record, whole
+        for ch in CHANNELS:
+            wf, md = shot.waves[ch], shot.waves[ch].metadata
+            first = md["window_start"] - 1
+            assert wf.raw.tobytes() == full[ch].raw[first:first + md["points"]].tobytes(), f"{ch}: not a slice"
+            assert abs(wf.time[0] - full[ch].time[first]) < md["x_increment"] / 2, f"{ch}: time axis"
+            for k in YCAL:
+                assert md[k] == full[ch].metadata[k], f"{ch}: {k} differs"
+        wf = shot.waves[CHANNELS[0]]
+        print(f"\nwindow {wf.metadata['points']} points from sample {wf.metadata['window_start']} of "
+              f"{wf.metadata['record_points']}, t {wf.time[0] * 1e3:.3f}..{wf.time[-1] * 1e3:.3f} ms; "
+              f"read C1+C2 {shot.read_s:.3f} s; identical to the full BYTE record")
+        failed = False
     finally:
-        _leave_running(scope)
-    lean = times[1:] or times
-    print(f"\n{CHANNELS}: {ref[CHANNELS[0]].points} points each, identical to read_channels BYTE")
-    print(f"MEDIAN read_shot (setup excluded): {statistics.median(lean):.3f} s, budget {BUDGET_S:g} s")
-    assert statistics.median(lean) <= BUDGET_S
+        _finish(scope, failed)
 
 
-@pytest.mark.skipif(LIVE_SHOTS <= 0, reason="set RIGOL_LIVE_SHOTS (e.g. 10) with shots firing")
-def test_live_shots():
-    scope = RigolDHO800(SCOPE_IP, verbose=False)
-    reads, rearms, new_records = [], [], 0
-    previous = None
+@pytest.mark.skipif(LIVE_SHOTS <= 0, reason="set RIGOL_LIVE_SHOTS (e.g. 300) with shots firing")
+def test_live_loop():
+    scope = _open()
+    stops, reads, lost = [], [], []
+    reconnects = clipped = duplicates = cal_changes = 0
+    previous = cal0 = None
+    lost_in_a_row = False
+    failed = True
     try:
-        for i in range(LIVE_SHOTS):
-            t0 = time.monotonic()
-            scope.run()  # a write with no reply: the re-arm is timed by the status polls below
-            statuses = []
-            while not statuses or statuses[-1] == "STOP":
-                if time.monotonic() - t0 > REARM_MAX_S:
-                    break
-                if statuses:
-                    time.sleep(0.05)  # gentle: at most ~7 queries per :RUN
-                statuses.append(scope.trigger_status())
-            t_rearm = time.monotonic() - t0
-            armed = statuses[-1] != "STOP"
-            if armed:
-                rearms.append(t_rearm)
-            time.sleep(max(0.0, PERIOD_S - (time.monotonic() - t0)))
-            t1 = time.monotonic()
-            shot = scope.read_shot(CHANNELS, window=WINDOW)
-            reads.append(time.monotonic() - t1)
-            codes = b"".join(shot[ch].raw.tobytes() for ch in CHANNELS)
-            new = previous is None or codes != previous
-            new_records += new
-            previous = codes
-            rearm_text = (f"re-armed {t_rearm * 1000:.0f} ms after :RUN ({statuses[-1]}, "
-                          f"{len(statuses)} status queries)" if armed
-                          else f"still STOP {t_rearm * 1000:.0f} ms after :RUN ({len(statuses)} status queries)")
-            print(f"\nSHOT {i + 1}: {rearm_text}, read C1+C2 {reads[-1]:.3f} s, "
-                  f"new record {'yes' if new else 'NO'}")
+        while len(stops) < LIVE_SHOTS:
+            try:
+                shot = scope.next_shot(timeout=NO_SHOT_S)
+            except RigolNoTrigger:
+                pytest.fail(f"no trigger for {NO_SHOT_S:g} s: are shots firing?")
+            except RigolShotLost as exc:
+                lost.append(str(exc))
+                print(f"\nLOST after {len(stops)} shots: {exc}")
+                if lost_in_a_row:
+                    raise
+                lost_in_a_row = True
+                time.sleep(RECONNECT_WAIT_S)
+                scope = _open()  # one reconnect; if it fails, the test ends
+                reconnects += 1
+                continue
+            lost_in_a_row = False
+            stops.append(shot.stop_monotonic)
+            reads.append(shot.read_s)
+            digest = hashlib.sha1(b"".join(shot.waves[ch].raw.tobytes() for ch in CHANNELS)).digest()
+            same = digest == previous
+            duplicates += same
+            previous = digest
+            n_clip = sum(int(np.count_nonzero((shot.waves[ch].raw == 0) | (shot.waves[ch].raw == 255)))
+                         for ch in CHANNELS)
+            clipped += n_clip > 0
+            cal = tuple(shot.waves[ch].metadata[k] for ch in CHANNELS for k in YCAL)
+            cal0 = cal0 or cal
+            cal_changes += cal != cal0
+            print(f"\nSHOT {len(stops)}: read C1+C2 {shot.read_s:.3f} s"
+                  + (f", {n_clip} clipped samples" if n_clip else "")
+                  + (", SAME RECORD AS PREVIOUS" if same else "")
+                  + (", CALIBRATION CHANGED" if cal != cal0 else ""))
+        failed = False
     finally:
-        _leave_running(scope)
-    rearm_text = (f"re-arm median {statistics.median(rearms) * 1000:.0f} ms, max {max(rearms) * 1000:.0f} ms "
-                  f"({len(rearms)} of {LIVE_SHOTS} re-armed within {REARM_MAX_S:g} s)" if rearms
-                  else f"never re-armed within {REARM_MAX_S:g} s")
-    print(f"\n{rearm_text}; read median {statistics.median(reads):.3f} s; "
-          f"{new_records} of {LIVE_SHOTS} records new")
-    assert max(reads[1:] or reads) <= BUDGET_S  # the first read includes the setup
-
-
-REPORT_QUERIES = (
-    ":ACQuire:TYPE?", ":ACQuire:MDEPth?", ":ACQuire:SRATe?",
-    ":TIMebase:MAIN:SCALe?", ":TIMebase:MAIN:OFFSet?", ":TIMebase:DELay:ENABle?",
-    ":TRIGger:SWEep?", ":TRIGger:HOLDoff?",
-    ":DISPlay:TYPE?", ":DISPlay:GRADing:TIME?", ":MEASure:STATistic:DISPlay?",
-    *(f":CHANnel{n}:DISPlay?" for n in range(1, 5)),
-    *(f":MATH{n}:DISPlay?" for n in range(1, 5)),
-)
-
-
-@pytest.mark.skipif(not os.environ.get("RIGOL_REPORT"), reason="set RIGOL_REPORT=1 to print the scope's settings")
-def test_report_settings():
-    """Read-only: settings that could slow the re-arm after :RUN, plus one screenshot.
-
-    One connection; queries only (nothing is set, no :STOP or :RUN). Stops at the first query
-    that gets no reply within 3 s. The screenshot goes to RIGOL_SCREENSHOT (default
-    rigol_screen.png in the current directory).
-    """
-    path = os.environ.get("RIGOL_SCREENSHOT", "rigol_screen.png")
-    with RigolDHO800(SCOPE_IP, verbose=False) as scope:
-        print(f"\n*IDN? {scope.idn}")
-        for q in REPORT_QUERIES:
-            print(f"{q} {scope._query(q, timeout=3)}")
-        scope.screen_png(path)
-        print(f"screenshot saved to {path}")
+        _finish(scope, failed)
+    gaps = np.diff(stops)
+    median_gap = float(np.median(gaps)) if gaps.size else 0.0
+    missed = int(sum(round(g / median_gap) - 1 for g in gaps if g > 1.5 * median_gap)) if median_gap else 0
+    print(f"\n{len(stops)} shots read, {len(lost)} lost, {reconnects} reconnects, "
+          f"~{missed} missed (STOP gap > 1.5 x median {median_gap:.3f} s)")
+    print(f"read C1+C2 median {statistics.median(reads):.3f} s, max {max(reads):.3f} s; "
+          f"{clipped} shots with clipping, {duplicates} duplicate records, {cal_changes} calibration changes")
+    assert not lost, lost
+    assert missed <= MAX_MISSED_PCT / 100 * LIVE_SHOTS
+    assert clipped == 0 and duplicates == 0 and cal_changes == 0
