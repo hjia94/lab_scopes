@@ -59,6 +59,9 @@ Public surface:
         sample_rate()                    -> float  (:ACQuire:SRATe?)
         vertical_scale(ch) / vertical_offset(ch)
         timebase_scale() / timebase_offset()
+        start_shots(chs, window=(-0.008, 0.092), settle=0.1, ...)   arm with :SINGle (shot cycle)
+        next_shot(timeout=None)          -> RigolShot   (wait, settle, read window, re-arm)
+        leave_running()                  restore the full read range, :RUN
         read_channels(chs, fmt='WORD')   -> {ch: Waveform}   (one shot, several channels)
         read_channel(ch, fmt='WORD')     -> Waveform   (read_channels for one channel)
         screen_png(path)                 -> path   (:DISPlay:DATA? PNG dump)
@@ -84,7 +87,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from lab_scopes.errors import ScopeConnectionError, ScopeError, ScopeTimeoutError
+from lab_scopes.errors import (
+    ScopeConnectionError,
+    ScopeError,
+    ScopeProtocolError,
+    ScopeTimeoutError,
+)
 from lab_scopes.transports.deadline import clamp, sleep
 from lab_scopes.transports.rigol_functions import (
     command,
@@ -121,6 +129,24 @@ class Waveform:
 
 class RigolScopeError(ScopeError):
     """Raised for protocol / state errors talking to the scope."""
+
+
+class RigolShotLost(RigolScopeError):
+    """``next_shot`` could not read this shot cleanly; the connection has been closed."""
+
+
+class RigolNoTrigger(RigolScopeError):
+    """``next_shot`` timed out with the scope armed and waiting; the connection stays open."""
+
+
+@dataclass
+class RigolShot:
+    """One shot from ``next_shot``."""
+
+    stop_time: float        # host time.time() when STOP was first seen (not the trigger time)
+    stop_monotonic: float   # the same moment, time.monotonic()
+    read_s: float           # seconds spent reading the channels
+    waves: dict             # {channel key as passed to start_shots: Waveform}
 
 
 class RigolDHO800:
@@ -189,6 +215,12 @@ class RigolDHO800:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
+        # A shot cycle on a healthy connection is ended properly: scope left running.
+        if self._cycle is not None and self.tn is not None:
+            try:
+                self.leave_running()
+            except Exception:
+                pass
         self.close()
 
     def __del__(self):
@@ -500,7 +532,7 @@ class RigolDHO800:
             'y_reference': self._query_float(':WAVeform:YREFerence?'),
         }
 
-    def _calibration_from_preamble(self, fmt_up):
+    def _calibration_from_preamble(self, fmt_up, timeout=15):
         """The six calibration values from one ``:WAVeform:PREamble?``.
 
         Reply: ``format,type,points,count,xinc,xorig,xref,yinc,yorig,yref``. Only the
@@ -508,7 +540,7 @@ class RigolDHO800:
         FORMat command was not applied). ``<points>`` is ignored: it is not the record
         length (see the module docstring).
         """
-        reply = self._query(':WAVeform:PREamble?')
+        reply = self._query(':WAVeform:PREamble?', timeout=timeout)
         fields = reply.split(',')
         try:
             values = [float(f) for f in fields]
@@ -547,8 +579,9 @@ class RigolDHO800:
         On the DHO804 (fw 00.01.05) WORD codes are not 0..4095: they sit around
         ``:WAVeform:YREFerence?`` (32768), spanning roughly 15,600..50,500 with about
         750 unevenly spaced levels per channel. ``'BYTE'`` (1 byte/point) is also
-        accepted but keeps about 4 fewer bits -- WORD is the right choice for data
-        acquisition. Conversion uses the literal guide formula
+        accepted and keeps about 4 fewer bits; for the interferometer J chose BYTE (bench
+        2026-12: phase differs from WORD by 0.6 mrad RMS against 9.6 mrad of pre-plasma
+        noise), read with ``start_shots`` / ``next_shot``. Conversion uses the literal guide formula
         ``voltage = (raw - YORigin - YREFerence) * YINCrement``.
 
         ``verify_window=True`` reads each batch's ``:WAVeform:STARt?/:STOP?`` back and
@@ -561,14 +594,10 @@ class RigolDHO800:
         state/protocol problem.
         """
         fmt_up = self._check_format(fmt)
-        targets = {}
-        for key in channels:
-            ch = self.channel_name(key)
-            if key in targets or ch in targets.values():
-                raise ValueError(f"channel {key!r} requested twice")
-            targets[key] = ch
-        if not targets:
-            raise ValueError("no channels to read")
+        targets = self._targets(channels)
+        # This read moves :WAVeform:STARt/STOP/FORMat; the shot cycle must redo its setup.
+        if self._cycle is not None:
+            self._cycle['setup'] = None
 
         self.wait_until_stopped()
 
@@ -582,6 +611,18 @@ class RigolDHO800:
 
         return {key: self._read_one_channel(ch, fmt_up, n_mdepth, tb_scale, tb_offset, verify_window)
                 for key, ch in targets.items()}
+
+    def _targets(self, channels):
+        """``{key: 'CHANnel<n>'}`` in the order given; ValueError on a duplicate or no channel."""
+        targets = {}
+        for key in channels:
+            ch = self.channel_name(key)
+            if key in targets or ch in targets.values():
+                raise ValueError(f"channel {key!r} requested twice")
+            targets[key] = ch
+        if not targets:
+            raise ValueError("no channels to read")
+        return targets
 
     def read_channel(self, channel, fmt='WORD', verify_window=False):
         """Read one displayed analog channel in MAXimum mode. Returns a ``Waveform``.
@@ -672,6 +713,222 @@ class RigolDHO800:
                       f"(~{float(tail[0]):.4g} V) -- the acquisition may not have "
                       f"captured a full record (no/late trigger, or :ACQuire:MDEPth larger "
                       f"than the timebase captures)")
+
+    # -- the shot cycle: :SINGle on a connection kept open --------------------- #
+
+    # Per-connection state of the shot cycle (start_shots): None when not started.
+    _cycle = None
+
+    def start_shots(self, channels, window=(-0.008, 0.092), settle=0.1, poll_interval=0.05,
+                    io_timeout=1.0, arm_timeout=1.0):
+        """Start the shot cycle on this connection: remember the settings and arm with ``:SINGle``.
+
+        Then call ``next_shot()`` once per shot; it re-arms right after each read. No
+        ``:STOP`` or ``:RUN`` per shot (bench 2026-12: ``:RUN`` took 30-340 ms to re-arm;
+        ``:SINGle`` re-arms fast, the scope stops itself after the trigger, and the sweep
+        setting stays as it is). Nothing here depends on the shot repetition rate.
+
+        ``window=(t_start, t_stop)``: seconds relative to the trigger, start included, stop
+        excluded; ``None`` reads the full record. ``settle``: wait after STOP is seen before
+        reading (bench: reading right after STOP failed about 1 in 10 reads; after 100 ms,
+        1 in about 1,800). ``poll_interval``: between ``:TRIGger:STATus?`` queries.
+        ``io_timeout``: limit for each per-shot reply, so a missing reply is noticed fast.
+        ``arm_timeout``: after ``:SINGle`` the status must leave STOP within this time
+        (bench: a stale STOP lasts about one poll); it has nothing to do with the shot rate.
+
+        The read settings (MAXimum, BYTE, ``:WAVeform:STARt``/``STOP``) are set on the first
+        shot, while the scope is stopped: in RUN, ``:WAVeform:PREamble?`` describes the screen
+        trace, and STARt/STOP are limited to the screen points. The window comes from
+        ``:ACQuire:SRATe?``, ``:TIMebase:MAIN:OFFSet?`` and ``:ACQuire:MDEPth?`` (record
+        origin = offset - MDEPth / (2 * SRATe)) and is read back.
+        """
+        targets = self._targets(channels)
+        if window is not None:
+            t_start, t_stop = (float(t) for t in window)
+            if not t_start < t_stop:
+                raise ValueError(f"window start must be before its stop: {window!r}")
+            window = (t_start, t_stop)
+        for name, value in (('settle', settle), ('poll_interval', poll_interval),
+                            ('io_timeout', io_timeout), ('arm_timeout', arm_timeout)):
+            if not value > 0:
+                raise ValueError(f"{name} must be positive: {value!r}")
+        self._cycle = {'targets': targets, 'window': window, 'settle': float(settle),
+                       'poll': float(poll_interval), 'io_timeout': float(io_timeout),
+                       'arm_timeout': float(arm_timeout), 'setup': None, 'armed_at': None}
+        self.arm()
+
+    def arm(self):
+        """``:SINGle``: arm for one shot. ``start_shots`` and ``next_shot`` call it; call it
+        yourself only after ``next_shot(rearm=False)``."""
+        if self._cycle is None:
+            raise RigolScopeError("start_shots() first")
+        try:
+            self._write(':SINGle')
+        except BaseException:
+            self.close()
+            raise
+        self._cycle['armed_at'] = time.monotonic()
+
+    def next_shot(self, timeout=None, rearm=True):
+        """Wait for the armed scope to capture a shot, read it, re-arm. Returns a ``RigolShot``.
+
+        1. Poll ``:TRIGger:STATus?`` every ``poll_interval`` until STOP follows a status
+           other than STOP (right after ``:SINGle`` the previous STOP can still be reported).
+           Call ``next_shot`` again right away after each shot (a loop, e.g. in its own
+           thread): a shot captured before the polling resumes shows no WAIT, and is
+           reported as ``RigolShotLost`` after ``arm_timeout``.
+        2. Wait ``settle``, then check the status is still STOP.
+        3. First shot only: the read settings (see ``start_shots``).
+        4. Per channel: ``:WAVeform:SOURce``, ``:WAVeform:PREamble?``, ``:WAVeform:DATA?``.
+           The block must be exactly the window length; PREamble ``x_increment`` and
+           ``x_origin`` must match the setup.
+        5. ``:SINGle`` (unless ``rearm=False``, which leaves this record in the scope).
+
+        ``timeout`` (s, default None = no limit) bounds step 1 only. It is not tied to the
+        shot rate: when it runs out while the scope is armed and waiting, ``RigolNoTrigger``
+        is raised and the connection stays open and armed, so just call ``next_shot`` again.
+
+        ``RigolShotLost``: the shot could not be read cleanly (a 0-byte, partial, wrong-size
+        or missing block, no reply to a query, never armed, or not STOP after the settle).
+        ``RigolScopeError``: the scope settings changed or could not be set. On either, and
+        on any other error, the connection is closed (its state is unknown). Reconnecting is
+        the caller's job: one new connection a few seconds later (the constructor's resync
+        and jam check run), then ``start_shots`` again. Never a reconnect loop.
+        """
+        cyc = self._cycle
+        if cyc is None:
+            raise RigolScopeError("start_shots() first")
+        if self.tn is None:
+            raise ScopeConnectionError(f"connection to {self.ip} is closed (closed, or an earlier I/O failure)")
+        try:
+            stop_time, stop_mono = self._wait_for_capture(cyc, timeout)
+            sleep(self.deadline, cyc['settle'])
+            status = self._status(cyc)
+            if status != 'STOP':
+                raise RigolShotLost(f"status {status} {cyc['settle']:g} s after STOP; shot lost")
+            if cyc['setup'] is None:
+                cyc['setup'] = self._setup_window(cyc)
+            t0 = time.monotonic()
+            waves = {key: self._read_window_channel(ch, cyc) for key, ch in cyc['targets'].items()}
+            read_s = time.monotonic() - t0
+            if rearm:
+                self.arm()
+            return RigolShot(stop_time=stop_time, stop_monotonic=stop_mono, read_s=read_s, waves=waves)
+        except RigolNoTrigger:
+            raise
+        except (ScopeTimeoutError, ScopeConnectionError, ScopeProtocolError) as exc:
+            self.close()
+            raise RigolShotLost(f"shot lost: {exc}") from exc
+        except BaseException:
+            self.close()
+            raise
+
+    def leave_running(self):
+        """End the shot cycle: ``:STOP``, ``:WAVeform:STARt 1`` / ``STOP <MDEPth>``, ``:RUN``.
+
+        Restores the full-record read range the cycle changed and leaves the scope running.
+        On a connection that failed, open a new one and call this there.
+        """
+        try:
+            self._write(':STOP')
+            n = self.memory_depth()
+            self._write(':WAVeform:STARt 1')
+            self._write(f':WAVeform:STOP {n}')
+            self._write(':RUN')
+        except BaseException:
+            self.close()
+            raise
+        self._cycle = None
+
+    def _status(self, cyc):
+        return self._query(':TRIGger:STATus?', timeout=cyc['io_timeout']).strip().upper()
+
+    def _wait_for_capture(self, cyc, timeout):
+        if cyc['armed_at'] is None:
+            raise RigolScopeError("not armed: call arm() after next_shot(rearm=False)")
+        start = time.monotonic()
+        armed = False
+        while True:
+            status = self._status(cyc)
+            now = time.monotonic()
+            if status != 'STOP':
+                armed = True
+            elif armed:
+                cyc['armed_at'] = None  # this :SINGle is used up
+                return time.time(), now
+            elif now - cyc['armed_at'] >= cyc['arm_timeout']:
+                raise RigolShotLost(
+                    f"status still STOP {now - cyc['armed_at']:.2f} s after :SINGle: not armed, "
+                    f"or the shot came before next_shot polled; shot lost")
+            if armed and timeout is not None and now - start >= timeout:
+                raise RigolNoTrigger(f"no trigger within {timeout:g} s (scope armed, status {status})")
+            sleep(self.deadline, cyc['poll'])
+
+    def _sample_index(self, t, x0, srate):
+        """First sample index at or after time ``t`` (0-based)."""
+        v = (t - x0) * srate
+        r = round(v)
+        return int(r) if abs(v - r) < 1e-6 else int(np.ceil(v))
+
+    def _setup_window(self, cyc):
+        io = cyc['io_timeout']
+        self._write(':WAVeform:MODE MAXimum')
+        self._write(':WAVeform:FORMat BYTE')
+        srate = float(self._query(':ACQuire:SRATe?', timeout=io))
+        offset = float(self._query(':TIMebase:MAIN:OFFSet?', timeout=io))
+        n_record = int(float(self._query(':ACQuire:MDEPth?', timeout=io)))
+        if srate <= 0 or n_record <= 0:
+            raise RigolScopeError(f"scope reported SRATe {srate}, MDEPth {n_record}; cannot read")
+        x0 = offset - n_record / (2 * srate)
+        first, end = 0, n_record
+        if cyc['window'] is not None:
+            first = max(0, self._sample_index(cyc['window'][0], x0, srate))
+            end = min(n_record, self._sample_index(cyc['window'][1], x0, srate))
+            if first >= end:
+                raise RigolScopeError(
+                    f"window {cyc['window'][0]:g}..{cyc['window'][1]:g} s is outside the record "
+                    f"({x0:g} s + {n_record} points at {srate:g} Sa/s)")
+        start, stop = first + 1, end  # 1-based, both included
+        # STARt 1 first: a STOP below the current STARt would be refused or clamped.
+        self._write(':WAVeform:STARt 1')
+        self._write(f':WAVeform:STOP {stop}')
+        self._write(f':WAVeform:STARt {start}')
+        got = (int(float(self._query(':WAVeform:STARt?', timeout=io))),
+               int(float(self._query(':WAVeform:STOP?', timeout=io))))
+        if got != (start, stop):
+            raise RigolScopeError(f"read window not applied: asked STARt/STOP {start}/{stop}, scope has {got[0]}/{got[1]}")
+        return {'start': start, 'n': stop - start + 1, 'record_points': n_record,
+                'x_increment': 1.0 / srate, 'x_origin': x0}
+
+    def _read_window_channel(self, ch, cyc):
+        setup, io = cyc['setup'], cyc['io_timeout']
+        n = setup['n']
+        self._write(f':WAVeform:SOURce {ch}')
+        cal = self._calibration_from_preamble('BYTE', timeout=io)
+        x_inc = setup['x_increment']
+        if abs(cal['x_increment'] - x_inc) > 1e-6 * x_inc:
+            raise RigolScopeError(
+                f"{ch}: PREamble x_increment {cal['x_increment']:g} s, expected {x_inc:g} s "
+                f"from :ACQuire:SRATe? (sample rate changed?)")
+        if abs(cal['x_origin'] - setup['x_origin']) > x_inc / 2:
+            raise RigolScopeError(
+                f"{ch}: PREamble x_origin {cal['x_origin']:g} s, expected {setup['x_origin']:g} s "
+                f"from :TIMebase:MAIN:OFFSet? and :ACQuire:MDEPth? (timebase changed?)")
+        try:
+            payload, declared = self._read_block(':WAVeform:DATA?', timeout=io)
+        except RigolScopeError as exc:  # a 0-byte block (#9000000000)
+            raise RigolShotLost(f"{ch}: {exc}") from exc
+        if declared != n:
+            raise RigolShotLost(f"{ch}: :WAVeform:DATA? returned {declared} bytes, expected {n}; shot lost")
+        raw = np.frombuffer(payload, dtype=np.uint8)
+        voltage = (raw.astype(np.float64) - cal['y_origin'] - cal['y_reference']) * cal['y_increment']
+        # PREamble x_origin is the full record's whatever STARt is: shift by (STARt - 1) samples.
+        x_origin = cal['x_origin'] + (setup['start'] - 1) * cal['x_increment']
+        t_arr = x_origin + (np.arange(n, dtype=np.float64) - cal['x_reference']) * cal['x_increment']
+        metadata = {'format': 0, 'type': 1, 'points': n, 'count': 1, **cal, 'x_origin': x_origin,
+                    'record_x_origin': cal['x_origin'], 'window_start': setup['start'],
+                    'record_points': setup['record_points']}
+        return Waveform(channel=ch, raw=raw, voltage=voltage, time=t_arr, metadata=metadata)
 
     # -- screenshot --------------------------------------------------------- #
 
