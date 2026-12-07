@@ -780,8 +780,8 @@ class RigolDHO800:
         2. Wait ``settle``, then check the status is still STOP.
         3. First shot only: the read settings (see ``start_shots``).
         4. Per channel: ``:WAVeform:SOURce``, ``:WAVeform:PREamble?``, ``:WAVeform:DATA?``.
-           The block must be exactly the window length; PREamble ``x_increment`` and
-           ``x_origin`` must match the setup.
+           PREamble ``x_increment`` and ``x_origin`` must match the setup (else the shot
+           is lost before any data is read); the block must be exactly the window length.
         5. ``:SINGle`` (unless ``rearm=False``, which leaves this record in the scope).
 
         ``timeout`` (s, default None = no limit) bounds step 1 only. It is not tied to the
@@ -789,8 +789,9 @@ class RigolDHO800:
         is raised and the connection stays open and armed, so just call ``next_shot`` again.
 
         ``RigolShotLost``: the shot could not be read cleanly (a 0-byte, partial, wrong-size
-        or missing block, no reply to a query, never armed, or not STOP after the settle).
-        ``RigolScopeError``: the scope settings changed or could not be set. On either, and
+        or missing block, no reply to a query, never armed, not STOP after the settle, or a
+        PREamble ``x_increment``/``x_origin`` that does not match the setup).
+        ``RigolScopeError``: the read settings could not be set. On either, and
         on any other error, the connection is closed (its state is unknown). Reconnecting is
         the caller's job: one new connection a few seconds later (the constructor's resync
         and jam check run), then ``start_shots`` again. Never a reconnect loop.
@@ -906,14 +907,18 @@ class RigolDHO800:
         self._write(f':WAVeform:SOURce {ch}')
         cal = self._calibration_from_preamble('BYTE', timeout=io)
         x_inc = setup['x_increment']
+        # A mismatch is a lost shot, not a settings error: on the bench (2026-12-06) one
+        # PREamble after a capture described the screen trace (x_increment 100 us) once in
+        # about 2,250 shots, with the settings unchanged. The caller's reconnect re-reads
+        # SRATe/OFFSet/MDEPth, so a real settings change fails again on the next shot.
         if abs(cal['x_increment'] - x_inc) > 1e-6 * x_inc:
-            raise RigolScopeError(
+            raise RigolShotLost(
                 f"{ch}: PREamble x_increment {cal['x_increment']:g} s, expected {x_inc:g} s "
-                f"from :ACQuire:SRATe? (sample rate changed?)")
+                f"from :ACQuire:SRATe?; shot lost")
         if abs(cal['x_origin'] - setup['x_origin']) > x_inc / 2:
-            raise RigolScopeError(
+            raise RigolShotLost(
                 f"{ch}: PREamble x_origin {cal['x_origin']:g} s, expected {setup['x_origin']:g} s "
-                f"from :TIMebase:MAIN:OFFSet? and :ACQuire:MDEPth? (timebase changed?)")
+                f"from :TIMebase:MAIN:OFFSet? and :ACQuire:MDEPth?; shot lost")
         try:
             payload, declared = self._read_block(':WAVeform:DATA?', timeout=io)
         except RigolScopeError as exc:  # a 0-byte block (#9000000000)

@@ -4,7 +4,7 @@ Uses the loopback fake scope of tests/test_rigol_deadline.py, with a status that
 :SINGle as on the DHO804 (a stale STOP, then WAIT, then STOP once the shot is captured).
 Covers: no :STOP/:RUN per shot, STOP counted only after a non-STOP status, the settle
 check, read settings once (window from SRATe/OFFSet/MDEPth, read back), the window's
-time axis, every way a shot is lost, a trigger timeout that keeps the connection, and the
+time axis, every way a shot is lost (including an unexpected PREamble x axis), a trigger timeout that keeps the connection, and the
 read range restored with :RUN at the end.
 
     pytest tests/test_rigol_shot_cycle.py -v
@@ -185,17 +185,24 @@ def test_not_stop_after_settle_is_a_lost_shot(fake):
     assert not any(line.startswith(":WAVeform") for line in server.lines())
 
 
-def test_changed_x_origin_raises_settings_error(fake):
-    moved = lambda state: preamble(state["src"], X0 if state["shot"] == 1 else X0 + 1e-3)  # noqa: E731
-    script, _ = cycle_scope(preambles={"CHANnel1": moved})
+@pytest.mark.parametrize("field", ["x_increment", "x_origin"])
+def test_unexpected_preamble_x_axis_is_a_lost_shot(fake, field):
+    # Bench 2026-12-06: once, the PREamble after a capture described the screen trace
+    # (x_increment 100 us, not 160 ns). Lost before any data is read.
+    def screen(state):
+        yinc, yorig, yref = YCAL[state["src"]]
+        xinc, xorg = (1e-4, X0) if field == "x_increment" else (X_INC, X0 + 1e-3)
+        return f"0,1,1000,1,{xinc:.6E},{xorg:.6E},0,{yinc:.6E},{yorig:g},{yref:g}\n".encode()
+    pre = lambda state: preamble(state["src"]) if state["shot"] == 1 else screen(state)  # noqa: E731
+    script, _ = cycle_scope(preambles={"CHANnel1": pre})
     server = fake(script)
     scope = connect(server)
     scope.start_shots(["C1", "C2"], **FAST)
     scope.next_shot()
-    with pytest.raises(RigolScopeError, match="x_origin") as err:
+    with pytest.raises(RigolShotLost, match=field):
         scope.next_shot()
-    assert not isinstance(err.value, RigolShotLost)
     assert not scope.connected
+    assert server.lines()[-1] == ":WAVeform:PREamble?"  # no DATA? read against a wrong axis
 
 
 def test_window_not_applied_raises(fake):
