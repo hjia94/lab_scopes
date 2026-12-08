@@ -60,6 +60,28 @@ def _send(tn, scpi, deadline):
             tn.sock.settimeout(step)
 
 
+# After a block whose terminator is wrong, read what else arrives for this long, to report
+# how many bytes the scope sent past the declared length. The connection is not reused.
+BAD_TERMINATOR_DRAIN_S = 0.3
+
+
+def _drain(tn, seconds):
+    """Bytes arriving within ``seconds``, stopping once ``seconds`` pass with nothing new."""
+    got = bytearray()
+    end = time.monotonic() + seconds
+    try:
+        while time.monotonic() < end:
+            chunk = _raw_socket_recv(tn, 65536, poll_timeout=0.05)
+            if chunk:
+                got += chunk
+                end = time.monotonic() + seconds
+            elif got and time.monotonic() >= end:
+                break
+    except (OSError, ScopeConnectionError):
+        pass
+    return bytes(got)
+
+
 def command(tn, scpi, timeout=15, binary_data=False, deadline=None):
     """Send a SCPI command or query and return the response.
 
@@ -85,6 +107,7 @@ def command(tn, scpi, timeout=15, binary_data=False, deadline=None):
             max_idle_time = min(2.0, max(0.5, timeout / 4.0))
             last_data_time = start_time
             total_expected = None
+            overflow = b''  # bytes that arrived past the declared block, kept for the error report
 
             try:
                 while time.monotonic() - start_time < timeout:
@@ -105,6 +128,7 @@ def command(tn, scpi, timeout=15, binary_data=False, deadline=None):
                                     total_expected = expected_buff_bytes(bytes(response[:header_length]))
 
                         if total_expected is not None and len(response) >= total_expected:
+                            overflow = bytes(response[total_expected:])
                             del response[total_expected:]
                             break
                     else:
@@ -136,8 +160,13 @@ def command(tn, scpi, timeout=15, binary_data=False, deadline=None):
 
             terminator = response[header_length + data_length:total_expected]
             if terminator not in (b'\n', b'\r'):
+                extra = terminator + overflow + _drain(tn, BAD_TERMINATOR_DRAIN_S)
+                last_newline = extra.rfind(b"\n")
                 raise ScopeProtocolError(
-                    f"Invalid binary block terminator for {scpi!r}: {terminator!r}"
+                    f"Invalid binary block terminator for {scpi!r}: {terminator!r}; header declared "
+                    f"{data_length} data bytes, then {len(extra)} bytes arrived where one newline "
+                    f"belongs (within {BAD_TERMINATOR_DRAIN_S:g} s; last newline at +{last_newline}; "
+                    f"first bytes {extra[:16].hex(' ')})"
                 )
 
             return response[:total_expected]

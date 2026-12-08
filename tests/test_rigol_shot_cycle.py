@@ -97,6 +97,8 @@ SETUP = [":WAVeform:MODE MAXimum", ":WAVeform:FORMat BYTE", ":ACQuire:SRATe?", "
          ":WAVeform:STARt?", ":WAVeform:STOP?"]
 READ = [":WAVeform:SOURce CHANnel1", ":WAVeform:PREamble?", ":WAVeform:DATA?",
         ":WAVeform:SOURce CHANnel2", ":WAVeform:PREamble?", ":WAVeform:DATA?"]
+END = [":STOP", ":TRIGger:STATus?", ":ACQuire:MDEPth?", ":WAVeform:STARt 1", ":WAVeform:STOP 10",
+       ":WAVeform:STARt?", ":WAVeform:STOP?", ":RUN"]
 WAIT = [":TRIGger:STATus?"] * 4  # stale STOP, WAIT, STOP (captured), STOP after the settle
 
 
@@ -110,7 +112,7 @@ def test_cycle_reads_window_and_rearms_without_stop_or_run(fake):
     assert server.lines() == (["*IDN?", ":SINGle"] + WAIT + SETUP + READ + [":SINGle"]
                               + WAIT + READ + [":SINGle"]
                               # leaving the context ends the cycle: full range back, running
-                              + [":STOP", ":ACQuire:MDEPth?", ":WAVeform:STARt 1", ":WAVeform:STOP 10", ":RUN"])
+                              + END)
     for shot in shots:
         assert shot.stop_time > 0 and shot.read_s >= 0
         assert list(shot.waves) == ["C1", "C2"]
@@ -130,21 +132,24 @@ def _block_header_then_stall(state):
     return lambda conn: (conn.sendall(b"#9000000004\x01\x02"), time.sleep(2))
 
 
-@pytest.mark.parametrize("bad", [
-    lambda state: b"#9000000000\n",                      # 0-byte block
-    lambda state: stall(2.0),                            # no reply
-    _block_header_then_stall,                            # partial block
-    lambda state: block(bytes(3)),                       # wrong size
-], ids=["zero-byte", "no-reply", "partial", "wrong-size"])
-def test_bad_data_reply_is_a_lost_shot_and_closes(fake, bad):
+@pytest.mark.parametrize("bad, detail", [
+    (lambda state: b"#9000000000\n", "empty TMC block"),                        # 0-byte block
+    (lambda state: stall(2.0), "No TMC header"),                                # no reply
+    (_block_header_then_stall, "Incomplete binary block"),                      # partial block
+    (lambda state: block(bytes(3)), "block declared 3 bytes"),                  # wrong size
+    # more bytes than declared (bench 2026-12-07: terminator b'\xaf')
+    (lambda state: b"#9000000004" + bytes(5) + b"\n", "declared 4 data bytes, then 2 bytes arrived where one newline belongs"),
+], ids=["zero-byte", "no-reply", "partial", "wrong-size", "extra-bytes"])
+def test_bad_data_reply_is_a_lost_shot_and_closes(fake, bad, detail):
     script, _ = cycle_scope(data={"CHANnel2": bad})
     server = fake(script)
     scope = connect(server)
     scope.start_shots(["C1", "C2"], **FAST)
     t0 = time.monotonic()
-    with pytest.raises(RigolShotLost):
+    with pytest.raises(RigolShotLost) as err:
         scope.next_shot()
     assert time.monotonic() - t0 < 1.5  # io_timeout 0.5 s, not the 15 s default
+    assert "CHANnel2: :WAVeform:DATA? (window 4 points)" in str(err.value) and detail in str(err.value)
     assert not scope.connected
     assert server.lines()[-1] == ":WAVeform:DATA?"  # no retry, no :SINGle on a broken link
 
@@ -213,3 +218,18 @@ def test_window_not_applied_raises(fake):
     with pytest.raises(RigolScopeError, match="read window not applied"):
         scope.next_shot()
     assert not scope.connected
+
+
+def test_leave_running_reports_range_not_restored_and_still_runs(fake):
+    script, _ = cycle_scope(readback={"start": 187501})
+    server = fake(script)
+    scope = connect(server)
+    scope._cycle = {"setup": None}  # as after a shot cycle
+    with pytest.raises(RigolScopeError, match="read range not restored: STARt/STOP 187501/10"):
+        scope.leave_running()
+    assert scope.connected
+    scope.close()
+    assert server.closed.wait(1.0)
+    lines = server.lines()
+    assert lines.count(":WAVeform:STARt 1") == 2  # written once more after the readback
+    assert lines[-1] == ":RUN"

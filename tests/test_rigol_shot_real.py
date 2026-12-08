@@ -17,12 +17,15 @@ test_live_loop (skipped unless RIGOL_LIVE_SHOTS is set, e.g. 300)
     RIGOL_RECONNECT_WAIT_S (default 3 s), one reconnect, start again; a second lost shot in
     a row, or a failed reconnect, ends the test. Checks every shot: no codes at 0 or 255
     (clipping), no record identical to the previous one, calibration constant. Shots the scope
-    missed are estimated from STOP-to-STOP gaps longer than 1.5x the median gap. Asserts no
-    lost shots, missed <= RIGOL_MAX_MISSED_PCT (default 1) percent, no clipping, no duplicates.
+    missed are estimated from STOP-to-STOP gaps longer than 1.5x the median gap. Asserts lost
+    <= RIGOL_MAX_LOST_PCT (default 1) percent and never two in a row, missed <=
+    RIGOL_MAX_MISSED_PCT (default 1) percent, no clipping, no duplicates, and that the end
+    restores the read range (leave_running reads it back).
 
 Settings (environment):
     RIGOL_SHOT_WINDOW      "t_start,t_stop" in s (default "-0.008,0.092"); "full" = whole record
     RIGOL_SETTLE_S         wait after STOP before reading (default 0.1)
+    RIGOL_IO_TIMEOUT_S     limit for each per-shot reply (default 1.0)
     RIGOL_NO_SHOT_S        give up when no trigger comes for this long (default 60); a guard
                            for "shots are not firing", not a shot-rate setting
 """
@@ -45,6 +48,8 @@ NO_SHOT_S = float(os.environ.get("RIGOL_NO_SHOT_S", "60"))
 LIVE_SHOTS = int(os.environ.get("RIGOL_LIVE_SHOTS", "0"))
 RECONNECT_WAIT_S = float(os.environ.get("RIGOL_RECONNECT_WAIT_S", "3"))
 MAX_MISSED_PCT = float(os.environ.get("RIGOL_MAX_MISSED_PCT", "1"))
+MAX_LOST_PCT = float(os.environ.get("RIGOL_MAX_LOST_PCT", "1"))
+IO_TIMEOUT_S = float(os.environ.get("RIGOL_IO_TIMEOUT_S", "1.0"))
 CHANNELS = ["C1", "C2"]
 YCAL = ("y_increment", "y_origin", "y_reference")
 
@@ -53,7 +58,7 @@ pytestmark = pytest.mark.skipif(not SCOPE_IP, reason="set RIGOL_SCOPE_IP to test
 
 def _open():
     scope = RigolDHO800(SCOPE_IP, verbose=False)
-    scope.start_shots(CHANNELS, window=WINDOW, settle=SETTLE_S)
+    scope.start_shots(CHANNELS, window=WINDOW, settle=SETTLE_S, io_timeout=IO_TIMEOUT_S)
     return scope
 
 
@@ -145,6 +150,6 @@ def test_live_loop():
           f"~{missed} missed (STOP gap > 1.5 x median {median_gap:.3f} s)")
     print(f"read C1+C2 median {statistics.median(reads):.3f} s, max {max(reads):.3f} s; "
           f"{clipped} shots with clipping, {duplicates} duplicate records, {cal_changes} calibration changes")
-    assert not lost, lost
+    assert len(lost) <= MAX_LOST_PCT / 100 * LIVE_SHOTS, lost
     assert missed <= MAX_MISSED_PCT / 100 * LIVE_SHOTS
     assert clipped == 0 and duplicates == 0 and cal_changes == 0

@@ -825,21 +825,41 @@ class RigolDHO800:
             raise
 
     def leave_running(self):
-        """End the shot cycle: ``:STOP``, ``:WAVeform:STARt 1`` / ``STOP <MDEPth>``, ``:RUN``.
+        """End the shot cycle: ``:STOP``, wait for STOP, ``:WAVeform:STARt 1`` / ``STOP
+        <MDEPth>`` read back (written once more if not applied), then ``:RUN`` in any case.
 
         Restores the full-record read range the cycle changed and leaves the scope running.
+        Raises ``RigolScopeError`` after the ``:RUN`` if the range could not be restored.
         On a connection that failed, open a new one and call this there.
         """
+        problem = None
         try:
-            self._write(':STOP')
-            n = self.memory_depth()
-            self._write(':WAVeform:STARt 1')
-            self._write(f':WAVeform:STOP {n}')
-            self._write(':RUN')
+            try:
+                self._write(':STOP')
+                try:  # an armed scope takes a moment to stop; writes sent too early are refused
+                    self.wait_until_stopped(timeout=1.0, poll_interval=0.05)
+                except ScopeTimeoutError:
+                    problem = "status not STOP within 1 s of :STOP"
+                n = self.memory_depth()
+                for attempt in range(2):
+                    if attempt:
+                        sleep(self.deadline, 0.1)
+                    self._write(':WAVeform:STARt 1')
+                    self._write(f':WAVeform:STOP {n}')
+                    got = (self._query_int(':WAVeform:STARt?'), self._query_int(':WAVeform:STOP?'))
+                    if got == (1, n):
+                        break
+                else:
+                    problem = f"read range not restored: STARt/STOP {got[0]}/{got[1]}, wanted 1/{n}"
+            finally:
+                if self.tn is not None:
+                    self._write(':RUN')  # leave it running even if the restore failed
         except BaseException:
             self.close()
             raise
         self._cycle = None
+        if problem:
+            raise RigolScopeError(f"leave_running: {problem} (scope set to :RUN)")
 
     def _status(self, cyc):
         return self._query(':TRIGger:STATus?', timeout=cyc['io_timeout']).strip().upper()
@@ -921,10 +941,11 @@ class RigolDHO800:
                 f"from :TIMebase:MAIN:OFFSet? and :ACQuire:MDEPth?; shot lost")
         try:
             payload, declared = self._read_block(':WAVeform:DATA?', timeout=io)
-        except RigolScopeError as exc:  # a 0-byte block (#9000000000)
-            raise RigolShotLost(f"{ch}: {exc}") from exc
+        except (RigolScopeError, ScopeTimeoutError, ScopeConnectionError, ScopeProtocolError) as exc:
+            # a 0-byte block (#9000000000), no reply, a partial block, a wrong terminator
+            raise RigolShotLost(f"{ch}: :WAVeform:DATA? (window {n} points): {exc}") from exc
         if declared != n:
-            raise RigolShotLost(f"{ch}: :WAVeform:DATA? returned {declared} bytes, expected {n}; shot lost")
+            raise RigolShotLost(f"{ch}: :WAVeform:DATA? (window {n} points): block declared {declared} bytes")
         raw = np.frombuffer(payload, dtype=np.uint8)
         voltage = (raw.astype(np.float64) - cal['y_origin'] - cal['y_reference']) * cal['y_increment']
         # PREamble x_origin is the full record's whatever STARt is: shift by (STARt - 1) samples.
