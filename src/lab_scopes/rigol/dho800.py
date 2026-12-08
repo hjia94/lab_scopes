@@ -148,6 +148,7 @@ class RigolShot:
     stop_monotonic: float   # the same moment, time.monotonic()
     read_s: float           # seconds spent reading the channels
     waves: dict             # {channel key as passed to start_shots: Waveform}
+    polls: int = 0          # status polls wait_capture made; 1 = STOP on the first poll
 
 
 class RigolDHO800:
@@ -721,7 +722,7 @@ class RigolDHO800:
     _cycle = None
 
     def start_shots(self, channels, window=(-0.008, 0.092), settle=0.1, poll_interval=0.05,
-                    io_timeout=1.0, arm_timeout=1.0):
+                    io_timeout=1.0, arm_timeout=1.0, arm=True):
         """Start the shot cycle on this connection: remember the settings and arm with ``:SINGle``.
 
         Then call ``next_shot()`` once per shot; it re-arms right after each read. No
@@ -736,6 +737,7 @@ class RigolDHO800:
         ``io_timeout``: limit for each per-shot reply, so a missing reply is noticed fast.
         ``arm_timeout``: after ``:SINGle`` the status must leave STOP within this time
         (bench: a stale STOP lasts about one poll); it has nothing to do with the shot rate.
+        ``arm=False``: do not send ``:SINGle`` here (the caller arms, e.g. ``arm(confirm=True)``).
 
         The read settings (MAXimum, BYTE, ``:WAVeform:STARt``/``STOP``) are set on the first
         shot, while the scope is stopped: in RUN, ``:WAVeform:PREamble?`` describes the screen
@@ -757,7 +759,8 @@ class RigolDHO800:
                        'poll': float(poll_interval), 'io_timeout': float(io_timeout),
                        'arm_timeout': float(arm_timeout), 'setup': None, 'armed_at': None,
                        'confirmed': False, 'stop': None}
-        self.arm()
+        if arm:  # False: the caller arms itself, e.g. arm(confirm=True) in lockstep
+            self.arm()
 
     def arm(self, confirm=False):
         """``:SINGle``: arm for one shot.
@@ -811,7 +814,7 @@ class RigolDHO800:
         if cyc.get('stop') is None:
             raise RigolScopeError("no capture to read: call wait_capture() first")
         def run():
-            stop_time, stop_mono = cyc['stop']
+            stop_time, stop_mono, polls = cyc['stop']
             sleep(self.deadline, cyc['settle'])
             status = self._status(cyc)
             if status != 'STOP':
@@ -822,7 +825,7 @@ class RigolDHO800:
             waves = {key: self._read_window_channel(ch, cyc) for key, ch in cyc['targets'].items()}
             cyc['stop'] = None
             return RigolShot(stop_time=stop_time, stop_monotonic=stop_mono,
-                             read_s=time.monotonic() - t0, waves=waves)
+                             read_s=time.monotonic() - t0, waves=waves, polls=polls)
         return self._cycle_call(run)
 
     def next_shot(self, timeout=None, rearm=True):
@@ -914,14 +917,16 @@ class RigolDHO800:
         if cyc['armed_at'] is None:
             raise RigolScopeError("not armed: call arm() after next_shot(rearm=False)")
         start = time.monotonic()
+        polls = 0
         while True:
             status = self._status(cyc)
+            polls += 1
             now = time.monotonic()
             if status != 'STOP':
                 cyc['confirmed'] = True
             elif cyc['confirmed']:
-                cyc.update(armed_at=None, confirmed=False, stop=(time.time(), now))  # this :SINGle is used up
-                return cyc['stop']
+                cyc.update(armed_at=None, confirmed=False, stop=(time.time(), now, polls))  # :SINGle used up
+                return cyc['stop'][:2]
             elif now - cyc['armed_at'] >= cyc['arm_timeout']:
                 raise RigolShotLost(
                     f"status still STOP {now - cyc['armed_at']:.2f} s after :SINGle: not armed, "

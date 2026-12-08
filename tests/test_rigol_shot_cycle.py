@@ -241,26 +241,27 @@ def test_confirmed_arm_takes_stop_on_first_poll(fake):
     script, state = cycle_scope(per_arm=("STOP", "WAIT"))
     server = fake(script)
     with connect(server) as scope:
-        scope.start_shots(["C1", "C2"], **FAST)
+        scope.start_shots(["C1", "C2"], arm=False, **FAST)
         scope.arm(confirm=True)
         state["seq"] = ["STOP"]  # the trigger came and the record is complete
         stop_time, stop_mono = scope.wait_capture(timeout=1.0)
         shot = scope.read_capture()
         assert shot.stop_monotonic == stop_mono and shot.stop_time == stop_time
+        assert shot.polls == 1
         lines = server.lines()
     np.testing.assert_array_equal(shot.waves["C2"].raw, CODES["CHANnel2"][3:7])
-    i = lines.index(":SINGle", 2)  # the confirmed arm (the first :SINGle is start_shots')
+    i = lines.index(":SINGle")  # start_shots(arm=False) sent none
     assert lines[i:i + 5] == [":SINGle", ":TRIGger:STATus?", ":TRIGger:STATus?",  # STOP (stale), WAIT
                               ":TRIGger:STATus?",                               # STOP: captured
                               ":TRIGger:STATus?"]                               # still STOP after the settle
-    assert lines.count(":SINGle") == 2  # read_capture does not re-arm
+    assert lines.count(":SINGle") == 1  # read_capture does not re-arm
 
 
 def test_confirmed_arm_that_never_leaves_stop_is_lost(fake):
     script, _ = cycle_scope(per_arm=("STOP",))
     server = fake(script)
     scope = connect(server)
-    scope.start_shots(["C1", "C2"], **FAST)
+    scope.start_shots(["C1", "C2"], arm=False, **FAST)
     with pytest.raises(RigolShotLost, match="not armed"):
         scope.arm(confirm=True)
     assert not scope.connected
