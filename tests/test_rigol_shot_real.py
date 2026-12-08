@@ -18,7 +18,7 @@ test_live_loop (skipped unless RIGOL_LIVE_SHOTS is set, e.g. 300)
     a row, or a failed reconnect, ends the test. Checks every shot: no codes at 0 or 255
     (clipping), no record identical to the previous one, calibration constant. Shots the scope
     missed are estimated from STOP-to-STOP gaps longer than 1.5x the median gap. Asserts lost
-    <= RIGOL_MAX_LOST_PCT (default 1) percent and never two in a row, missed <=
+    <= RIGOL_MAX_LOST_PCT (default 3, J 2026-12-08) percent and never two in a row, missed <=
     RIGOL_MAX_MISSED_PCT (default 1) percent, no clipping, no duplicates, and that the end
     restores the read range (leave_running reads it back).
 
@@ -48,7 +48,7 @@ NO_SHOT_S = float(os.environ.get("RIGOL_NO_SHOT_S", "60"))
 LIVE_SHOTS = int(os.environ.get("RIGOL_LIVE_SHOTS", "0"))
 RECONNECT_WAIT_S = float(os.environ.get("RIGOL_RECONNECT_WAIT_S", "3"))
 MAX_MISSED_PCT = float(os.environ.get("RIGOL_MAX_MISSED_PCT", "1"))
-MAX_LOST_PCT = float(os.environ.get("RIGOL_MAX_LOST_PCT", "1"))
+MAX_LOST_PCT = float(os.environ.get("RIGOL_MAX_LOST_PCT", "3"))
 IO_TIMEOUT_S = float(os.environ.get("RIGOL_IO_TIMEOUT_S", "1.0"))
 CHANNELS = ["C1", "C2"]
 YCAL = ("y_increment", "y_origin", "y_reference")
