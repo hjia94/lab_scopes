@@ -17,7 +17,9 @@ test_live_loop (skipped unless RIGOL_LIVE_SHOTS is set, e.g. 300)
     RIGOL_RECONNECT_WAIT_S (default 3 s), one reconnect, start again; a second lost shot in
     a row, or a failed reconnect, ends the test. Checks every shot: no codes at 0 or 255
     (clipping), no record identical to the previous one, calibration constant. Shots the scope
-    missed are estimated from STOP-to-STOP gaps longer than 1.5x the median gap. Asserts lost
+    missed are estimated from STOP-to-STOP gaps longer than 1.5x the median gap (not in
+    lockstep: there STOP is seen at the poll, not the trigger, and skipped shots are by
+    design, so no estimate and no missed check). Asserts lost
     <= RIGOL_MAX_LOST_PCT (default 3, J 2026-12-08) percent and never two in a row, missed <=
     RIGOL_MAX_MISSED_PCT (default 1) percent, no clipping, no duplicates, and that the end
     restores the read range (leave_running reads it back).
@@ -26,6 +28,11 @@ Settings (environment):
     RIGOL_SHOT_WINDOW      "t_start,t_stop" in s (default "-0.008,0.092"); "full" = whole record
     RIGOL_SETTLE_S         wait after STOP before reading (default 0.1)
     RIGOL_IO_TIMEOUT_S     limit for each per-shot reply (default 1.0)
+    RIGOL_LOCKSTEP         "1": the live loop uses arm(confirm=True) / wait_capture / read_capture
+    RIGOL_POLL_S           status poll interval (default 0.05)
+    RIGOL_WAIT_DELAY_S     lockstep only: sleep this long between the confirmed arm and the
+                           first poll (default 0). Longer than the shot spacing, the trigger
+                           lands first and the first poll finds STOP, as in interf_raw
     RIGOL_NO_SHOT_S        give up when no trigger comes for this long (default 60); a guard
                            for "shots are not firing", not a shot-rate setting
 """
@@ -50,6 +57,9 @@ RECONNECT_WAIT_S = float(os.environ.get("RIGOL_RECONNECT_WAIT_S", "3"))
 MAX_MISSED_PCT = float(os.environ.get("RIGOL_MAX_MISSED_PCT", "1"))
 MAX_LOST_PCT = float(os.environ.get("RIGOL_MAX_LOST_PCT", "3"))
 IO_TIMEOUT_S = float(os.environ.get("RIGOL_IO_TIMEOUT_S", "1.0"))
+LOCKSTEP = os.environ.get("RIGOL_LOCKSTEP", "") not in ("", "0")
+POLL_S = float(os.environ.get("RIGOL_POLL_S", "0.05"))
+WAIT_DELAY_S = float(os.environ.get("RIGOL_WAIT_DELAY_S", "0"))
 CHANNELS = ["C1", "C2"]
 YCAL = ("y_increment", "y_origin", "y_reference")
 
@@ -58,7 +68,8 @@ pytestmark = pytest.mark.skipif(not SCOPE_IP, reason="set RIGOL_SCOPE_IP to test
 
 def _open():
     scope = RigolDHO800(SCOPE_IP, verbose=False)
-    scope.start_shots(CHANNELS, window=WINDOW, settle=SETTLE_S, io_timeout=IO_TIMEOUT_S)
+    scope.start_shots(CHANNELS, window=WINDOW, settle=SETTLE_S, io_timeout=IO_TIMEOUT_S, poll_interval=POLL_S,
+                      arm=not LOCKSTEP)
     return scope
 
 
@@ -106,11 +117,18 @@ def test_live_loop():
     reconnects = clipped = duplicates = cal_changes = 0
     previous = cal0 = None
     lost_in_a_row = False
+    first_poll = 0
     failed = True
     try:
         while len(stops) < LIVE_SHOTS:
             try:
-                shot = scope.next_shot(timeout=NO_SHOT_S)
+                if LOCKSTEP:  # as interf_raw will: confirmed arm, wait, read; no re-arm inside
+                    scope.arm(confirm=True)
+                    time.sleep(WAIT_DELAY_S)  # > the shot spacing: the trigger lands before polling
+                    scope.wait_capture(timeout=NO_SHOT_S)
+                    shot = scope.read_capture()
+                else:
+                    shot = scope.next_shot(timeout=NO_SHOT_S)
             except RigolNoTrigger:
                 pytest.fail(f"no trigger for {NO_SHOT_S:g} s: are shots firing?")
             except RigolShotLost as exc:
@@ -124,6 +142,7 @@ def test_live_loop():
                 reconnects += 1
                 continue
             lost_in_a_row = False
+            first_poll += shot.polls == 1
             stops.append(shot.stop_monotonic)
             reads.append(shot.read_s)
             digest = hashlib.sha1(b"".join(shot.waves[ch].raw.tobytes() for ch in CHANNELS)).digest()
@@ -136,7 +155,7 @@ def test_live_loop():
             cal = tuple(shot.waves[ch].metadata[k] for ch in CHANNELS for k in YCAL)
             cal0 = cal0 or cal
             cal_changes += cal != cal0
-            print(f"\nSHOT {len(stops)}: read C1+C2 {shot.read_s:.3f} s"
+            print(f"\nSHOT {len(stops)}: read C1+C2 {shot.read_s:.3f} s, {shot.polls} status polls"
                   + (f", {n_clip} clipped samples" if n_clip else "")
                   + (", SAME RECORD AS PREVIOUS" if same else "")
                   + (", CALIBRATION CHANGED" if cal != cal0 else ""))
@@ -145,11 +164,16 @@ def test_live_loop():
         _finish(scope, failed)
     gaps = np.diff(stops)
     median_gap = float(np.median(gaps)) if gaps.size else 0.0
-    missed = int(sum(round(g / median_gap) - 1 for g in gaps if g > 1.5 * median_gap)) if median_gap else 0
-    print(f"\n{len(stops)} shots read, {len(lost)} lost, {reconnects} reconnects, "
-          f"~{missed} missed (STOP gap > 1.5 x median {median_gap:.3f} s)")
+    if LOCKSTEP:  # STOP times are poll times here and shots between cycles are skipped on purpose
+        missed = 0
+        missed_note = f"missed not estimated in lockstep (poll-to-poll median {median_gap:.3f} s)"
+    else:
+        missed = int(sum(round(g / median_gap) - 1 for g in gaps if g > 1.5 * median_gap)) if median_gap else 0
+        missed_note = f"~{missed} missed (STOP gap > 1.5 x median {median_gap:.3f} s)"
+    print(f"\n{len(stops)} shots read, {len(lost)} lost, {reconnects} reconnects, {missed_note}")
     print(f"read C1+C2 median {statistics.median(reads):.3f} s, max {max(reads):.3f} s; "
-          f"{clipped} shots with clipping, {duplicates} duplicate records, {cal_changes} calibration changes")
+          f"{clipped} shots with clipping, {duplicates} duplicate records, {cal_changes} calibration changes; "
+          f"{first_poll} shots found STOP on the first poll")
     assert len(lost) <= MAX_LOST_PCT / 100 * LIVE_SHOTS, lost
     assert missed <= MAX_MISSED_PCT / 100 * LIVE_SHOTS
     assert clipped == 0 and duplicates == 0 and cal_changes == 0

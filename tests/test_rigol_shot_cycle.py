@@ -233,3 +233,35 @@ def test_leave_running_reports_range_not_restored_and_still_runs(fake):
     lines = server.lines()
     assert lines.count(":WAVeform:STARt 1") == 2  # written once more after the readback
     assert lines[-1] == ":RUN"
+
+
+def test_confirmed_arm_takes_stop_on_first_poll(fake):
+    # Lockstep with the LeCroy: arm and confirm, then poll only after the trigger, when the
+    # Rigol has already stopped. No WAIT is seen by wait_capture, and the shot still counts.
+    script, state = cycle_scope(per_arm=("STOP", "WAIT"))
+    server = fake(script)
+    with connect(server) as scope:
+        scope.start_shots(["C1", "C2"], arm=False, **FAST)
+        scope.arm(confirm=True)
+        state["seq"] = ["STOP"]  # the trigger came and the record is complete
+        stop_time, stop_mono = scope.wait_capture(timeout=1.0)
+        shot = scope.read_capture()
+        assert shot.stop_monotonic == stop_mono and shot.stop_time == stop_time
+        assert shot.polls == 1
+        lines = server.lines()
+    np.testing.assert_array_equal(shot.waves["C2"].raw, CODES["CHANnel2"][3:7])
+    i = lines.index(":SINGle")  # start_shots(arm=False) sent none
+    assert lines[i:i + 5] == [":SINGle", ":TRIGger:STATus?", ":TRIGger:STATus?",  # STOP (stale), WAIT
+                              ":TRIGger:STATus?",                               # STOP: captured
+                              ":TRIGger:STATus?"]                               # still STOP after the settle
+    assert lines.count(":SINGle") == 1  # read_capture does not re-arm
+
+
+def test_confirmed_arm_that_never_leaves_stop_is_lost(fake):
+    script, _ = cycle_scope(per_arm=("STOP",))
+    server = fake(script)
+    scope = connect(server)
+    scope.start_shots(["C1", "C2"], arm=False, **FAST)
+    with pytest.raises(RigolShotLost, match="not armed"):
+        scope.arm(confirm=True)
+    assert not scope.connected
