@@ -61,6 +61,7 @@ Public surface:
         timebase_scale() / timebase_offset()
         start_shots(chs, window=(-0.008, 0.092), settle=0.1, ...)   arm with :SINGle (shot cycle)
         next_shot(timeout=None)          -> RigolShot   (wait, settle, read window, re-arm)
+        arm(confirm=False) / wait_capture(timeout) / read_capture()   the three steps of next_shot
         leave_running()                  restore the full read range, :RUN
         read_channels(chs, fmt='WORD')   -> {ch: Waveform}   (one shot, several channels)
         read_channel(ch, fmt='WORD')     -> Waveform   (read_channels for one channel)
@@ -754,55 +755,63 @@ class RigolDHO800:
                 raise ValueError(f"{name} must be positive: {value!r}")
         self._cycle = {'targets': targets, 'window': window, 'settle': float(settle),
                        'poll': float(poll_interval), 'io_timeout': float(io_timeout),
-                       'arm_timeout': float(arm_timeout), 'setup': None, 'armed_at': None}
+                       'arm_timeout': float(arm_timeout), 'setup': None, 'armed_at': None,
+                       'confirmed': False, 'stop': None}
         self.arm()
 
-    def arm(self):
-        """``:SINGle``: arm for one shot. ``start_shots`` and ``next_shot`` call it; call it
-        yourself only after ``next_shot(rearm=False)``."""
-        if self._cycle is None:
-            raise RigolScopeError("start_shots() first")
-        try:
-            self._write(':SINGle')
-        except BaseException:
-            self.close()
-            raise
-        self._cycle['armed_at'] = time.monotonic()
+    def arm(self, confirm=False):
+        """``:SINGle``: arm for one shot.
 
-    def next_shot(self, timeout=None, rearm=True):
-        """Wait for the armed scope to capture a shot, read it, re-arm. Returns a ``RigolShot``.
-
-        1. Poll ``:TRIGger:STATus?`` every ``poll_interval`` until STOP follows a status
-           other than STOP (right after ``:SINGle`` the previous STOP can still be reported).
-           Call ``next_shot`` again right away after each shot (a loop, e.g. in its own
-           thread): a shot captured before the polling resumes shows no WAIT, and is
-           reported as ``RigolShotLost`` after ``arm_timeout``.
-        2. Wait ``settle``, then check the status is still STOP.
-        3. First shot only: the read settings (see ``start_shots``).
-        4. Per channel: ``:WAVeform:SOURce``, ``:WAVeform:PREamble?``, ``:WAVeform:DATA?``.
-           PREamble ``x_increment`` and ``x_origin`` must match the setup (else the shot
-           is lost before any data is read); the block must be exactly the window length.
-        5. ``:SINGle`` (unless ``rearm=False``, which leaves this record in the scope).
-
-        ``timeout`` (s, default None = no limit) bounds step 1 only. It is not tied to the
-        shot rate: when it runs out while the scope is armed and waiting, ``RigolNoTrigger``
-        is raised and the connection stays open and armed, so just call ``next_shot`` again.
-
-        ``RigolShotLost``: the shot could not be read cleanly (a 0-byte, partial, wrong-size
-        or missing block, no reply to a query, never armed, not STOP after the settle, or a
-        PREamble ``x_increment``/``x_origin`` that does not match the setup).
-        ``RigolScopeError``: the read settings could not be set. On either, and
-        on any other error, the connection is closed (its state is unknown). Reconnecting is
-        the caller's job: one new connection a few seconds later (the constructor's resync
-        and jam check run), then ``start_shots`` again. Never a reconnect loop.
+        ``confirm=True`` then polls ``:TRIGger:STATus?`` until it leaves STOP (at most
+        ``arm_timeout``; else ``RigolShotLost``, connection closed). After a confirmed arm,
+        ``wait_capture`` takes STOP on its first poll as the capture, so a caller that only
+        starts polling after the trigger (lockstep with another scope) still gets the shot.
+        ``start_shots`` and ``next_shot`` arm without confirming.
         """
-        cyc = self._cycle
-        if cyc is None:
-            raise RigolScopeError("start_shots() first")
-        if self.tn is None:
-            raise ScopeConnectionError(f"connection to {self.ip} is closed (closed, or an earlier I/O failure)")
-        try:
-            stop_time, stop_mono = self._wait_for_capture(cyc, timeout)
+        cyc = self._require_cycle()
+        def run():
+            self._write(':SINGle')
+            cyc.update(armed_at=time.monotonic(), confirmed=False, stop=None)
+            if confirm:
+                while True:
+                    status = self._status(cyc)
+                    if status != 'STOP':
+                        cyc['confirmed'] = True
+                        return
+                    waited = time.monotonic() - cyc['armed_at']
+                    if waited >= cyc['arm_timeout']:
+                        raise RigolShotLost(f"status still STOP {waited:.2f} s after :SINGle: not armed")
+                    sleep(self.deadline, cyc['poll'])
+        self._cycle_call(run)
+
+    def wait_capture(self, timeout=None):
+        """Wait until the armed scope has captured a shot. Returns ``(stop_time, stop_monotonic)``.
+
+        Polls ``:TRIGger:STATus?`` every ``poll_interval``. STOP counts as the capture once
+        the scope was seen armed (a status other than STOP) since the last ``:SINGle``, or at
+        once after ``arm(confirm=True)``; right after an unconfirmed ``:SINGle`` the previous
+        STOP can still be reported. Unconfirmed and still STOP after ``arm_timeout``:
+        ``RigolShotLost``. ``timeout`` (s, None = no limit) is not tied to the shot rate: when
+        it runs out while the scope is armed, ``RigolNoTrigger`` is raised and the connection
+        stays open and armed.
+        """
+        cyc = self._require_cycle()
+        return self._cycle_call(lambda: self._wait_for_capture(cyc, timeout))
+
+    def read_capture(self):
+        """Read the shot ``wait_capture`` found, without re-arming. Returns a ``RigolShot``.
+
+        Waits ``settle``, checks the status is still STOP, sets the read settings on the
+        first shot (see ``start_shots``), then per channel ``:WAVeform:SOURce``,
+        ``:WAVeform:PREamble?``, ``:WAVeform:DATA?``. PREamble ``x_increment`` and
+        ``x_origin`` must match the setup (else the shot is lost before any data is read);
+        the block must be exactly the window length.
+        """
+        cyc = self._require_cycle()
+        if cyc.get('stop') is None:
+            raise RigolScopeError("no capture to read: call wait_capture() first")
+        def run():
+            stop_time, stop_mono = cyc['stop']
             sleep(self.deadline, cyc['settle'])
             status = self._status(cyc)
             if status != 'STOP':
@@ -811,10 +820,47 @@ class RigolDHO800:
                 cyc['setup'] = self._setup_window(cyc)
             t0 = time.monotonic()
             waves = {key: self._read_window_channel(ch, cyc) for key, ch in cyc['targets'].items()}
-            read_s = time.monotonic() - t0
-            if rearm:
-                self.arm()
-            return RigolShot(stop_time=stop_time, stop_monotonic=stop_mono, read_s=read_s, waves=waves)
+            cyc['stop'] = None
+            return RigolShot(stop_time=stop_time, stop_monotonic=stop_mono,
+                             read_s=time.monotonic() - t0, waves=waves)
+        return self._cycle_call(run)
+
+    def next_shot(self, timeout=None, rearm=True):
+        """``wait_capture(timeout)``, ``read_capture()``, then ``arm()`` unless ``rearm=False``
+        (which leaves this record in the scope). Returns the ``RigolShot``.
+
+        Call it again right away after each shot (a loop, e.g. in its own thread): after an
+        unconfirmed ``:SINGle``, a shot captured before the polling resumes shows no WAIT,
+        and is reported as ``RigolShotLost`` after ``arm_timeout``. A caller that polls only
+        after the trigger uses ``arm(confirm=True)`` / ``wait_capture`` / ``read_capture``.
+
+        Errors, for this and the three steps: ``RigolShotLost``: the shot could not be read
+        cleanly (a 0-byte, partial, wrong-size or missing block, no reply to a query, never
+        armed, not STOP after the settle, or a PREamble ``x_increment``/``x_origin`` that does
+        not match the setup). ``RigolScopeError``: the read settings could not be set. On
+        either, and on any other error except ``RigolNoTrigger``, the connection is closed
+        (its state is unknown). Reconnecting is the caller's job: one new connection a few
+        seconds later (the constructor's resync and jam check run), then ``start_shots``
+        again. Never a reconnect loop.
+        """
+        self.wait_capture(timeout)
+        shot = self.read_capture()
+        if rearm:
+            self.arm()
+        return shot
+
+    def _require_cycle(self):
+        if self._cycle is None:
+            raise RigolScopeError("start_shots() first")
+        if self.tn is None:
+            raise ScopeConnectionError(f"connection to {self.ip} is closed (closed, or an earlier I/O failure)")
+        return self._cycle
+
+    def _cycle_call(self, fn):
+        """Run one shot-cycle step: ``RigolNoTrigger`` passes with the connection open; a
+        transport error becomes ``RigolShotLost``; any error closes the connection."""
+        try:
+            return fn()
         except RigolNoTrigger:
             raise
         except (ScopeTimeoutError, ScopeConnectionError, ScopeProtocolError) as exc:
@@ -868,20 +914,19 @@ class RigolDHO800:
         if cyc['armed_at'] is None:
             raise RigolScopeError("not armed: call arm() after next_shot(rearm=False)")
         start = time.monotonic()
-        armed = False
         while True:
             status = self._status(cyc)
             now = time.monotonic()
             if status != 'STOP':
-                armed = True
-            elif armed:
-                cyc['armed_at'] = None  # this :SINGle is used up
-                return time.time(), now
+                cyc['confirmed'] = True
+            elif cyc['confirmed']:
+                cyc.update(armed_at=None, confirmed=False, stop=(time.time(), now))  # this :SINGle is used up
+                return cyc['stop']
             elif now - cyc['armed_at'] >= cyc['arm_timeout']:
                 raise RigolShotLost(
                     f"status still STOP {now - cyc['armed_at']:.2f} s after :SINGle: not armed, "
-                    f"or the shot came before next_shot polled; shot lost")
-            if armed and timeout is not None and now - start >= timeout:
+                    f"or the shot came before the polling started; shot lost")
+            if cyc['confirmed'] and timeout is not None and now - start >= timeout:
                 raise RigolNoTrigger(f"no trigger within {timeout:g} s (scope armed, status {status})")
             sleep(self.deadline, cyc['poll'])
 

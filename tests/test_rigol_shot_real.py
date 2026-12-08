@@ -26,6 +26,9 @@ Settings (environment):
     RIGOL_SHOT_WINDOW      "t_start,t_stop" in s (default "-0.008,0.092"); "full" = whole record
     RIGOL_SETTLE_S         wait after STOP before reading (default 0.1)
     RIGOL_IO_TIMEOUT_S     limit for each per-shot reply (default 1.0)
+    RIGOL_LOCKSTEP         "1": the live loop uses arm(confirm=True) / wait_capture / read_capture
+    RIGOL_POLL_S           status poll interval (default 0.05); a long one (e.g. 0.5) makes the
+                           first poll after the trigger often find STOP already, as in lockstep
     RIGOL_NO_SHOT_S        give up when no trigger comes for this long (default 60); a guard
                            for "shots are not firing", not a shot-rate setting
 """
@@ -50,6 +53,8 @@ RECONNECT_WAIT_S = float(os.environ.get("RIGOL_RECONNECT_WAIT_S", "3"))
 MAX_MISSED_PCT = float(os.environ.get("RIGOL_MAX_MISSED_PCT", "1"))
 MAX_LOST_PCT = float(os.environ.get("RIGOL_MAX_LOST_PCT", "3"))
 IO_TIMEOUT_S = float(os.environ.get("RIGOL_IO_TIMEOUT_S", "1.0"))
+LOCKSTEP = os.environ.get("RIGOL_LOCKSTEP", "") not in ("", "0")
+POLL_S = float(os.environ.get("RIGOL_POLL_S", "0.05"))
 CHANNELS = ["C1", "C2"]
 YCAL = ("y_increment", "y_origin", "y_reference")
 
@@ -58,7 +63,7 @@ pytestmark = pytest.mark.skipif(not SCOPE_IP, reason="set RIGOL_SCOPE_IP to test
 
 def _open():
     scope = RigolDHO800(SCOPE_IP, verbose=False)
-    scope.start_shots(CHANNELS, window=WINDOW, settle=SETTLE_S, io_timeout=IO_TIMEOUT_S)
+    scope.start_shots(CHANNELS, window=WINDOW, settle=SETTLE_S, io_timeout=IO_TIMEOUT_S, poll_interval=POLL_S)
     return scope
 
 
@@ -110,7 +115,12 @@ def test_live_loop():
     try:
         while len(stops) < LIVE_SHOTS:
             try:
-                shot = scope.next_shot(timeout=NO_SHOT_S)
+                if LOCKSTEP:  # as interf_raw will: confirmed arm, wait, read; no re-arm inside
+                    scope.arm(confirm=True)
+                    scope.wait_capture(timeout=NO_SHOT_S)
+                    shot = scope.read_capture()
+                else:
+                    shot = scope.next_shot(timeout=NO_SHOT_S)
             except RigolNoTrigger:
                 pytest.fail(f"no trigger for {NO_SHOT_S:g} s: are shots firing?")
             except RigolShotLost as exc:
