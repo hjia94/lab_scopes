@@ -142,9 +142,16 @@ class RigolNoTrigger(RigolScopeError):
 
 @dataclass
 class RigolShot:
-    """One shot from ``next_shot``."""
+    """One shot from ``next_shot`` / ``read_capture``.
 
-    stop_time: float        # host time.time() when STOP was first seen (not the trigger time)
+    ``stop_time`` and ``stop_monotonic`` are when a status poll first saw STOP, not when the
+    scope triggered: the trigger came at most one ``poll_interval`` earlier only while the
+    loop was polling. With ``arm(confirm=True)`` and the first poll made later (lockstep),
+    the trigger can be any time between the arm and that poll. Never use them as the capture
+    time or to pair the shot with another instrument.
+    """
+
+    stop_time: float        # host time.time() when a poll first saw STOP (not the trigger time)
     stop_monotonic: float   # the same moment, time.monotonic()
     read_s: float           # seconds spent reading the channels
     waves: dict             # {channel key as passed to start_shots: Waveform}
@@ -796,7 +803,8 @@ class RigolDHO800:
         STOP can still be reported. Unconfirmed and still STOP after ``arm_timeout``:
         ``RigolShotLost``. ``timeout`` (s, None = no limit) is not tied to the shot rate: when
         it runs out while the scope is armed, ``RigolNoTrigger`` is raised and the connection
-        stays open and armed.
+        stays open and armed. The returned times are those of the poll that saw STOP, not of
+        the trigger (see ``RigolShot``).
         """
         cyc = self._require_cycle()
         return self._cycle_call(lambda: self._wait_for_capture(cyc, timeout))

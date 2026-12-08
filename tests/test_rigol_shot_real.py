@@ -17,7 +17,9 @@ test_live_loop (skipped unless RIGOL_LIVE_SHOTS is set, e.g. 300)
     RIGOL_RECONNECT_WAIT_S (default 3 s), one reconnect, start again; a second lost shot in
     a row, or a failed reconnect, ends the test. Checks every shot: no codes at 0 or 255
     (clipping), no record identical to the previous one, calibration constant. Shots the scope
-    missed are estimated from STOP-to-STOP gaps longer than 1.5x the median gap. Asserts lost
+    missed are estimated from STOP-to-STOP gaps longer than 1.5x the median gap (not in
+    lockstep: there STOP is seen at the poll, not the trigger, and skipped shots are by
+    design, so no estimate and no missed check). Asserts lost
     <= RIGOL_MAX_LOST_PCT (default 3, J 2026-12-08) percent and never two in a row, missed <=
     RIGOL_MAX_MISSED_PCT (default 1) percent, no clipping, no duplicates, and that the end
     restores the read range (leave_running reads it back).
@@ -162,9 +164,13 @@ def test_live_loop():
         _finish(scope, failed)
     gaps = np.diff(stops)
     median_gap = float(np.median(gaps)) if gaps.size else 0.0
-    missed = int(sum(round(g / median_gap) - 1 for g in gaps if g > 1.5 * median_gap)) if median_gap else 0
-    print(f"\n{len(stops)} shots read, {len(lost)} lost, {reconnects} reconnects, "
-          f"~{missed} missed (STOP gap > 1.5 x median {median_gap:.3f} s)")
+    if LOCKSTEP:  # STOP times are poll times here and shots between cycles are skipped on purpose
+        missed = 0
+        missed_note = f"missed not estimated in lockstep (poll-to-poll median {median_gap:.3f} s)"
+    else:
+        missed = int(sum(round(g / median_gap) - 1 for g in gaps if g > 1.5 * median_gap)) if median_gap else 0
+        missed_note = f"~{missed} missed (STOP gap > 1.5 x median {median_gap:.3f} s)"
+    print(f"\n{len(stops)} shots read, {len(lost)} lost, {reconnects} reconnects, {missed_note}")
     print(f"read C1+C2 median {statistics.median(reads):.3f} s, max {max(reads):.3f} s; "
           f"{clipped} shots with clipping, {duplicates} duplicate records, {cal_changes} calibration changes; "
           f"{first_poll} shots found STOP on the first poll")
