@@ -45,7 +45,7 @@ pip install "lab-scopes[dev] @ git+https://github.com/hjia94/lab_scopes.git"    
 ```python
 from lab_scopes.lecroy import LeCroyScope
 
-with LeCroyScope("192.168.1.100") as scope:
+with LeCroyScope("<scope address>") as scope:
     for trace in scope.displayed_traces():
         data, wavedesc = scope.acquire(trace)   # scaled volts + raw WAVEDESC
         time = scope.time_array(trace)
@@ -54,15 +54,77 @@ with LeCroyScope("192.168.1.100") as scope:
 
 ### Rigol DHO800 / DHO900
 
-`RigolDHO800` reads the **full acquisition record** (not just the on-screen
-window). It batches `:WAVeform:DATA?` transfers around the firmware's
+Two ways to read: a **shot cycle** on one kept-open connection, for a scope that
+an external trigger fires once per shot, or a **one-off read** of the whole
+record.
+
+#### Shot cycle (since 0.5.0)
+
+```python
+from lab_scopes.rigol import RigolDHO800, RigolNoTrigger, RigolShotLost
+
+with RigolDHO800("<scope address>", timeout=1.0) as scope:
+    scope.start_shots(["C1", "C2"], window=(-0.008, 0.092))  # arms with :SINGle
+    while running:
+        shot = scope.next_shot(timeout=60)    # wait for STOP, settle, read, re-arm
+        ref, pla = shot.waves["C1"], shot.waves["C2"]  # Waveform: uint8 codes, volts, time
+# leaving the block calls leave_running(): full read range restored, scope in RUN
+```
+
+- **One `:SINGle` per shot.** No `:STOP`/`:RUN` per shot. The scope stops by
+  itself after its trigger, and the sweep setting is left as it is.
+- **A time window, in BYTE.** `window=(t_start, t_stop)` is in seconds from the
+  trigger (`None` reads the whole record). On the first shot the driver sets
+  `:WAVeform:MODE MAXimum`, `FORMat BYTE` and `STARt`/`STOP`, while the scope is
+  stopped, from `:ACQuire:SRATe?`, `:TIMebase:MAIN:OFFSet?` and
+  `:ACQuire:MDEPth?`, and reads them back. `Waveform.raw` holds uint8 codes, and
+  `metadata['x_origin']` is the first sample of the window.
+- **Settle before reading.** The read starts `settle` (0.1 s) after STOP is
+  seen. On the bench, reading at once failed about 1 read in 10.
+- **No repetition rate.** Nothing depends on the shot rate. `timeout` is only
+  how long to wait for a trigger.
+- **Lockstep with another scope.** Call `arm(confirm=True)` right before arming
+  the scope whose trigger-out fires this one. After that scope's capture, call
+  `wait_capture(timeout)` and then `read_capture()`. After a confirmed arm, STOP
+  on the first poll counts as the capture. `start_shots(..., arm=False)` leaves
+  the first arm to you.
+- **`RigolShot`** has `waves`, `read_s` and `polls`. `stop_time` and
+  `stop_monotonic` are when a poll saw STOP, not when the scope triggered. Never
+  use them as the capture time or to pair shots.
+
+Errors, for `next_shot` and its three steps:
+
+- `RigolShotLost`: the shot could not be read cleanly. That covers a 0-byte,
+  partial, wrong-size or missing block, no reply, never armed, not STOP after
+  the settle, or a `:WAVeform:PREamble?` that doesn't match the setup. The
+  connection is closed.
+- `RigolNoTrigger`: `timeout` ran out with the scope armed. The connection stays
+  open and armed.
+- `RigolScopeError`: the read settings could not be set. The connection is
+  closed.
+
+To reconnect, open one new `RigolDHO800` a few seconds later and call
+`start_shots` again. **Never reconnect in a loop.** Rapid connect/close cycles
+can jam port 5555 until the scope is power-cycled. The constructor detects a
+jam and raises `ScopeProtocolError`.
+
+Bench (DHO804, fw 00.01.05, 1M-point record at 6.25 MSa/s, window -8..92 ms =
+625,000 points): C1+C2 read in a median of 0.34 s, max 0.43 s. Over 8 hours of
+lockstep operation, 5,863 shots were read with no lost shot and one connection.
+Earlier runs lost 2 shots in 602 (a block with extra bytes), each recovered by
+one reconnect.
+
+#### One-off read of the whole record
+
+`read_channels` reads the **full acquisition record**, not just the on-screen
+window. It batches `:WAVeform:DATA?` transfers around the firmware's
 per-transfer cap and applies the calibration formula from the programming
 guide.
 
 ```python
 from lab_scopes.rigol import RigolDHO800
 
-scope = RigolDHO800("192.168.1.50")
+scope = RigolDHO800("<scope address>")
 scope.single()                       # arm a single capture
 scope.wait_until_stopped()           # block until acquisition completes
 waves = scope.read_channels(scope.displayed_channels())  # {ch: Waveform}
@@ -78,11 +140,11 @@ Key methods: `run` / `stop` / `single`, `set_sweep`, `trigger_status`,
 `read_channels` / `read_channel`, and `screen_png`.
 
 `read_channels(channels)` reads several channels of one stopped acquisition and
-does the once-per-shot queries (stop check, memory depth, timebase) once.
-`read_channel(ch)` is the same for one channel. WORD (the default) returns
-little-endian uint16 values; on the DHO804 they sit around `YREFerence` 32768
-(about 15,600..50,500), not 0..4095, and `Waveform.voltage` applies the scope's
-calibration.
+sends the once-per-shot queries (stop check, memory depth, timebase) only once.
+`read_channel(ch)` does the same for one channel. WORD (the default) returns
+little-endian uint16 values. On the DHO804 they sit around `YREFerence` 32768
+(about 15,600..50,500), not 0..4095. `fmt='BYTE'` returns uint8 codes.
+`Waveform.voltage` applies the scope's calibration.
 
 **Time limits and errors.** Every wait has its own ceiling (15 s per text query,
 a byte-scaled ceiling per waveform chunk). Pass a `Deadline` to cap a whole
@@ -102,9 +164,10 @@ backoff is never shortened to fit; the operation fails instead.
 Failures raise `lab_scopes.errors` types: `ScopeTimeoutError`,
 `ScopeConnectionError`, `ScopeProtocolError`, and `RigolScopeError` for
 device-state problems. All are `ScopeError`, a `RuntimeError`. After a
-transport failure the connection is closed and later calls raise
-`ScopeConnectionError`: port 5555 has no device clear, so a late reply would
-otherwise answer the next query. Open a new `RigolDHO800` to reconnect.
+transport failure the connection is closed, and later calls raise
+`ScopeConnectionError`. This is because port 5555 has no device clear, so a late
+reply would otherwise answer the next query. Open a new `RigolDHO800` to
+reconnect.
 
 ### Offline file readers
 
@@ -116,8 +179,20 @@ volts, time, gain, offset = read_trc_data_simplified("capture.trc")
 
 ---
 
+## What's new in 0.5.1
+
+- **Rigol lockstep steps.** `next_shot` is split into `arm(confirm=True)`,
+  `wait_capture(timeout)` and `read_capture()`, so a caller can arm the Rigol
+  right before another scope and poll it only after that scope's capture.
+  `next_shot` still runs all three. `start_shots(..., arm=False)` leaves the
+  first arm to the caller. `RigolShot.polls` counts the status polls.
+
 ## What's new in 0.5.0
 
+- **Rigol shot cycle.** `start_shots` / `next_shot` / `leave_running` read one
+  time window per shot in BYTE on a kept-open connection, with one `:SINGle`
+  per shot and no `:STOP`/`:RUN`. Lost shots raise `RigolShotLost`, and a
+  trigger timeout raises `RigolNoTrigger`. See the shot cycle under Quick start.
 - **Rigol time limits without signals.** An optional `Deadline` bounds a whole
   Rigol operation (connect, queries, waveform reads, settle delays), on
   Windows and Linux. Commands sent and replies decoded are unchanged.
@@ -255,6 +330,23 @@ Trace selection is automatic: the suite uses the first available result of
 `displayed_traces()` / `displayed_channels()`, and per-trace tests skip
 individually if nothing is on screen.
 
+### Rigol hardware tests
+
+Each is skipped unless `RIGOL_SCOPE_IP` is set, and each module docstring
+lists its settings. Run one file at a time, with `-v -s`. None of them loops
+connections.
+
+- [tests/test_rigol_shot_real.py](tests/test_rigol_shot_real.py) needs shots
+  firing, at any rate. `test_same_record` checks that the window read matches
+  the same record read in full. `test_live_loop` (with `RIGOL_LIVE_SHOTS=300`,
+  for example) reads shots in a loop and reconnects once after a lost shot.
+  It asserts limits on lost shots (`RIGOL_MAX_LOST_PCT`, default 3) and checks
+  for clipping and duplicates. `RIGOL_LOCKSTEP=1` uses the lockstep steps.
+- [tests/test_rigol_timing_real.py](tests/test_rigol_timing_real.py) times reads
+  of one stopped record. It needs no trigger.
+- [tests/test_rigol_scope_real.py](tests/test_rigol_scope_real.py) runs
+  full-record WORD reads at each memory depth.
+
 ### Offline suite (no hardware)
 
 Most of the suite needs no instrument. From a clone:
@@ -276,6 +368,9 @@ The offline tests cover:
 - `test_rigol_chunked_read.py` — batched Rigol waveform reads.
 - `test_rigol_deadline.py` — Rigol deadlines and error handling against a
   loopback fake scope, including the exact command bytes sent.
+- `test_rigol_shot_cycle.py` — the Rigol shot cycle against a fake scope: lost
+  shots of every kind, trigger timeout, lockstep first poll, and
+  `leave_running` restoring the read range.
 - `test_legacy_imports.py`, `test_rigol_imports.py`,
   `test_imports_no_pyvisa.py` — legacy shims, Rigol exports, and that the
   package imports without `pyvisa` installed.
