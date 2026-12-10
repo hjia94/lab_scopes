@@ -12,7 +12,7 @@ the package historically imported -- ``RigolScope``, ``acquire(trace) ->
 
 Typical usage (unchanged):
 
-    with RigolScope('192.168.7.59') as scope:
+    with RigolScope('<scope address>') as scope:
         scope.set_trigger_mode('SINGLE')
         # ... poll scope.trigger_status() until 'STOP' ...
         voltage, hdr = scope.acquire('C1')
