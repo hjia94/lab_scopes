@@ -12,14 +12,16 @@ PRECONDITIONS (do these on the scope, by hand, before running):
     1. Pick a channel and set its on-scope averaging count (Math/processing or
        Cn.AverageSweeps) to a SMALL value, e.g. 5-20, so each cycle completes
        quickly. The suite reads AverageSweeps; it does not configure it for you
-       unless you set ALLOW_SET_AVERAGING = True below.
+       unless you set LECROY_ALLOW_SET_AVERAGING=1.
     2. Make sure that channel is DISPLAYED.
     3. Provide a trigger source so sweeps actually accumulate in NORM/AUTO
        (otherwise the wait will simply time out -- which the suite reports).
-    4. Set SCOPE_IP below (and optionally CHANNEL) to your scope.
+    4. Set LECROY_SCOPE_IP (and optionally LECROY_CHANNEL) in the environment.
 
 RUN:
-    pytest tests/test_lecroy_averaging_real.py -v -s
+    LECROY_SCOPE_IP=<address> pytest tests/test_lecroy_averaging_real.py -v -s
+
+    With LECROY_SCOPE_IP unset or empty every test is skipped.
 
     -s is important: the report test prints to stdout. Paste the whole
     output (especially the AVERAGING-MODE REPORT block) back for diagnosis.
@@ -27,7 +29,7 @@ RUN:
 WARNING: unlike the sequence suite, these tests are NOT read-only with respect
 to acquisition state -- they change TRIG_MODE and issue CLEAR_SWEEPS, and the
 fixture teardown leaves the scope free-running in AUTO. With
-ALLOW_SET_AVERAGING=True the suite also overwrites the channel's AverageSweeps
+LECROY_ALLOW_SET_AVERAGING=1 the suite also overwrites the channel's AverageSweeps
 and does NOT restore it.
 
 Manual references (MAUI Remote Control & Automation Manual):
@@ -36,6 +38,7 @@ Manual references (MAUI Remote Control & Automation Manual):
     p. 7-27       TRIG_MODE AUTO/NORM/SINGLE/STOP semantics.
 """
 
+import os
 import time
 
 import numpy as np
@@ -44,10 +47,10 @@ import pytest
 from lab_scopes.lecroy import LeCroyScope
 
 
-# === user configuration =====================================================
-SCOPE_IP = "192.168.7.65"   # set to your scope's IPv4 address; None => skip all
-CHANNEL = None              # None => channel from max_averaging_count(); or "C1"
-ALLOW_SET_AVERAGING = False # True => the suite may set a small AverageSweeps
+# === user configuration (environment) =======================================
+SCOPE_IP = os.environ.get("LECROY_SCOPE_IP", "")  # empty: every test is skipped
+CHANNEL = os.environ.get("LECROY_CHANNEL") or None  # None => from max_averaging_count(); or "C1"
+ALLOW_SET_AVERAGING = os.environ.get("LECROY_ALLOW_SET_AVERAGING") == "1"  # may set a small AverageSweeps
 SET_AVERAGING_TO = 10       # used only when ALLOW_SET_AVERAGING is True
 WAIT_TIMEOUT = 60           # per wait_for_sweeps/wait_for_max_sweeps call (s)
 CLEAR_SETTLE_S = 0.25       # settle after CLEAR_SWEEPS; matches wait_for_sweeps
@@ -55,7 +58,7 @@ CLEAR_SETTLE_S = 0.25       # settle after CLEAR_SWEEPS; matches wait_for_sweeps
 
 
 _real = pytest.mark.skipif(
-    not SCOPE_IP, reason="set SCOPE_IP in this file to test a real LeCroy scope"
+    not SCOPE_IP, reason="set LECROY_SCOPE_IP to test a real LeCroy scope"
 )
 
 # Shared report dict, populated across tests and printed at the end.

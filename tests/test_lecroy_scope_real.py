@@ -1,21 +1,23 @@
 """Comprehensive real-hardware test suite for LeCroyScope.
 
-Edit the two constants below to enable / configure.
+Configured from the environment (no file edits needed):
 
-    SCOPE_IP     - set to the scope's IPv4 address ("192.168.1.100") to enable
-                   the suite. Leave as None to keep every test skipped.
-    MUTATING     - False: run the read-only / acquisition / report tests.
-                   True : run ONLY the tests that change scope state
-                          (trigger mode cycling, ~15 s self-calibration,
-                          vertical-scale and averaging-count round-trips).
-                          These restore prior state on exit but briefly
-                          disturb the scope, so run them on a scope that
-                          isn't actively acquiring data you care about.
+    LECROY_SCOPE_IP  - the scope's address. Unset or empty: every test is
+                       skipped, so the offline suite stays clean.
+    LECROY_MUTATING  - unset: run the read-only / acquisition / report tests.
+                       1 : run ONLY the tests that change scope state
+                           (trigger mode cycling, ~15 s self-calibration,
+                           vertical-scale and averaging-count round-trips).
+                           These restore prior state on exit but briefly
+                           disturb the scope, so run them on a scope that
+                           isn't actively acquiring data you care about.
+    LECROY_SHOW_PLOT - 1: plot displayed traces (V vs s) at end of session.
 
 Run with `-s` to see the end-of-session report live:
-    pytest tests/test_lecroy_scope_real.py -v -s
+    LECROY_SCOPE_IP=<address> pytest tests/test_lecroy_scope_real.py -v -s
 """
 
+import os
 import time
 
 import numpy as np
@@ -24,24 +26,24 @@ import pytest
 from lab_scopes.lecroy import LeCroyHeader, LeCroyNoDataError, LeCroyScope, WAVEDESC_SIZE
 
 
-# === user configuration =====================================================
-SCOPE_IP = "192.168.7.63"
-MUTATING = False
-SHOW_PLOT = False  # True: plot displayed traces (V vs s) at end of session
+# === user configuration (environment) =======================================
+SCOPE_IP = os.environ.get("LECROY_SCOPE_IP", "")  # empty: every test is skipped
+MUTATING = os.environ.get("LECROY_MUTATING") == "1"
+SHOW_PLOT = os.environ.get("LECROY_SHOW_PLOT") == "1"  # plot displayed traces at end
 # ============================================================================
 
 
 _real = pytest.mark.skipif(
-    not SCOPE_IP, reason="set SCOPE_IP in this test file to test a real LeCroy scope"
+    not SCOPE_IP, reason="set LECROY_SCOPE_IP to test a real LeCroy scope"
 )
 # @_mutating bundles two markers: a "mutating" tag so the collection hook can
-# identify these tests, and the MUTATING=False skip. In MUTATING=True mode only
+# identify these tests, and the MUTATING=False skip. In MUTATING mode only
 # tests carrying the "mutating" tag run; everything else in this file is
 # skipped by pytest_collection_modifyitems in conftest.py.
 def _mutating(func):
     func = pytest.mark.mutating(func)
     func = pytest.mark.skipif(
-        not MUTATING, reason="MUTATING=False; skipping state-mutating test"
+        not MUTATING, reason="LECROY_MUTATING unset; skipping state-mutating test"
     )(func)
     return func
 
