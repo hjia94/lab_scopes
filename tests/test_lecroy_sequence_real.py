@@ -13,10 +13,12 @@ PRECONDITIONS (do these on the scope, by hand, before running):
        segments (e.g. Horizontal -> Sequence; set Num Segments to 4+).
     2. Make sure the chosen trace is DISPLAYED and has data (trigger it /
        set AUTO so segments actually fill).
-    3. Set SCOPE_IP below (and optionally TRACE) to your scope.
+    3. Set LECROY_SCOPE_IP (and optionally LECROY_TRACE) in the environment.
 
 RUN:
-    pytest tests/test_lecroy_sequence_real.py -v -s
+    LECROY_SCOPE_IP=<address> pytest tests/test_lecroy_sequence_real.py -v -s
+
+    With LECROY_SCOPE_IP unset or empty every test is skipped.
 
     -s is important: the report test prints to stdout. Paste the whole
     output (especially the SEQUENCE-MODE REPORT block) back for diagnosis.
@@ -35,6 +37,7 @@ Manual references (MAUI Remote Control & Automation Manual):
     p. 7-152/153  WAVEFORM_SETUP SN=0 -> all segments; SN=n -> segment n.
 """
 
+import os
 import struct
 
 import numpy as np
@@ -43,14 +46,14 @@ import pytest
 from lab_scopes.lecroy import LeCroyScope, LeCroyNoDataError, WAVEDESC_SIZE
 
 
-# === user configuration =====================================================
-SCOPE_IP = "192.168.7.65"   # set to your scope's IPv4 address; None => skip all
-TRACE = None                # None => first displayed trace; or e.g. "C2"
+# === user configuration (environment) =======================================
+SCOPE_IP = os.environ.get("LECROY_SCOPE_IP", "")  # empty: every test is skipped
+TRACE = os.environ.get("LECROY_TRACE") or None    # None => first displayed trace; or e.g. "C2"
 # ============================================================================
 
 
 _real = pytest.mark.skipif(
-    not SCOPE_IP, reason="set SCOPE_IP in this file to test a real LeCroy scope"
+    not SCOPE_IP, reason="set LECROY_SCOPE_IP to test a real LeCroy scope"
 )
 
 # Shared report dict, populated by the report test and printed at the end.

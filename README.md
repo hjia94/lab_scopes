@@ -295,35 +295,31 @@ master/slave arming and sweep-counter completion primitives are covered offline
 by [tests/test_lecroy_arm_sync.py](tests/test_lecroy_arm_sync.py) (no hardware
 required).
 
-The suite has two mutually exclusive modes selected by the `MUTATING` flag:
+The suite is configured from the environment, so the file needs no edits.
+With `LECROY_SCOPE_IP` unset or empty every test is skipped, which keeps the
+offline suite clean. It has two mutually exclusive modes selected by
+`LECROY_MUTATING`:
 
-- `MUTATING = False` (default) runs the read-only and acquisition tests plus
-  the end-of-session report.
-- `MUTATING = True` runs **only** state-mutating tests: trigger-mode cycling,
+- unset (default) runs the read-only and acquisition tests plus the
+  end-of-session report.
+- `LECROY_MUTATING=1` runs **only** state-mutating tests: trigger-mode cycling,
   `*CAL?` self-calibration (~15 s), and the vertical-scale and averaging-count
   round-trips.
 
 1. Download the test file into any working directory, along with
    [tests/conftest.py](tests/conftest.py) (same directory) — it registers the
-   `mutating` marker and implements `MUTATING = True` filtering. Without it,
-   `MUTATING = True` runs *all* tests instead of only the state-mutating ones.
+   `mutating` marker and implements the `LECROY_MUTATING=1` filtering. Without
+   it, `LECROY_MUTATING=1` runs *all* tests instead of only the state-mutating
+   ones.
 
-2. Edit the constants at the top of `test_lecroy_scope_real.py`:
-
-   ```python
-   SCOPE_IP  = "<scope address>"  # leave None to keep every test skipped
-   MUTATING  = False            # True runs ONLY the state-mutating tests
-   SHOW_PLOT = False            # True plots displayed traces at end of run
-   ```
-
-   With `SHOW_PLOT = True` (and `MUTATING = False`), the run ends with a
-   matplotlib figure — one subplot per displayed trace, axis units auto-scaled.
-
-3. Run with `-s` so the end-of-session report prints live:
+2. Run with `-s` so the end-of-session report prints live:
 
    ```bash
-   pytest test_lecroy_scope_real.py -v -s
+   LECROY_SCOPE_IP=<address> pytest test_lecroy_scope_real.py -v -s
    ```
+
+   Add `LECROY_SHOW_PLOT=1` (without `LECROY_MUTATING`) to end the run with a
+   matplotlib figure — one subplot per displayed trace, axis units auto-scaled.
 
    The report lists per-trace metadata (samples, dt, sampling rate, vertical
    gain/offset, V/div, coupling, record type, timebase, sweeps_per_acq,
